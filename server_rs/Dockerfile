@@ -6,7 +6,7 @@ FROM --platform=$BUILDPLATFORM rust:1-trixie AS build
 ARG TARGETARCH
 ARG TARGETVARIANT
 
-# protoc is required by build.rs (buffa-build / prost-build).
+# protoc is required by build.rs (buffa-build).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends protobuf-compiler
 

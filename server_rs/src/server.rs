@@ -12,10 +12,13 @@ use geo::MultiPolygon;
 use ntex::http::header;
 use ntex::util::Bytes;
 use ntex::web::{self, middleware::DefaultHeaders, HttpResponse};
-use prometheus::{Counter, Encoder, Histogram, HistogramOpts, Opts, Registry, TextEncoder};
+use prometheus::{
+    Counter, Encoder, Histogram, HistogramOpts, IntGauge, Opts, Registry, TextEncoder,
+};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -23,6 +26,14 @@ use time::{OffsetDateTime, UtcOffset};
 // Application state
 // ---------------------------------------------------------------------------
 
+/// Application state shared by the HTTP handlers.
+///
+/// ntex 4 passes this as per-worker service state: the server factory clones
+/// it once per worker, and `web::State` is what lets routes be registered with
+/// `to_with_state`. All fields are cheap clones over shared state, so every
+/// worker still uses the same geocoder, forward-index lock and metrics
+/// registry.
+#[derive(Clone)]
 pub struct AppState {
     pub geocoder: Arc<Geocoder>,
     /// `Err` carries the build failure so the handler can answer 503 instead of
@@ -33,6 +44,10 @@ pub struct AppState {
     /// Parsed road graph section of the loaded cache, when present.
     pub road_graph: Option<Arc<RoadGraph>>,
     pub metrics: Metrics,
+}
+
+impl web::State for AppState {
+    type Error = web::DefaultError;
 }
 
 /// Response header carrying the loaded cache's `date_created` timestamp, so a
@@ -71,6 +86,71 @@ fn utc_cache_date(date_created: &str) -> Option<String> {
 // Metrics (always on)
 // ---------------------------------------------------------------------------
 
+/// Largest value observed in a sliding window, without a background task.
+///
+/// The window is split into one slot per second: an observation replaces its
+/// slot when it belongs to another second and otherwise keeps the larger
+/// value. [`WindowedMax::max`] therefore returns the exact maximum over the
+/// last `window_secs` seconds (the maximum over per-second maxima is the
+/// maximum), and drops expired slots, so a scrape after a quiet period sees
+/// the window decay instead of the last spike. This makes `max_over_time()`
+/// reporting work even though a Prometheus scrape cannot observe every
+/// request.
+struct WindowedMax {
+    started: Instant,
+    window_secs: u64,
+    slots: Mutex<Vec<WindowSlot>>,
+}
+
+#[derive(Clone, Copy)]
+struct WindowSlot {
+    second: u64,
+    max: u64,
+}
+
+impl WindowedMax {
+    fn new(window_secs: u64) -> Self {
+        let window_secs = window_secs.max(1);
+        Self {
+            started: Instant::now(),
+            window_secs,
+            slots: Mutex::new(vec![WindowSlot { second: 0, max: 0 }; window_secs as usize]),
+        }
+    }
+
+    /// Records one observed value for the current second.
+    fn observe(&self, value: u64) {
+        self.observe_at(self.started.elapsed().as_secs(), value);
+    }
+
+    /// Records a value for an explicit monotonic second; tests use this to
+    /// exercise expiry without waiting in real time.
+    fn observe_at(&self, second: u64, value: u64) {
+        let mut slots = self.slots.lock().unwrap_or_else(|err| err.into_inner());
+        let slot = &mut slots[(second % self.window_secs) as usize];
+        if slot.second == second {
+            slot.max = slot.max.max(value);
+        } else {
+            *slot = WindowSlot { second, max: value };
+        }
+    }
+
+    /// Returns the largest value observed within the current window.
+    fn max(&self) -> u64 {
+        self.max_at(self.started.elapsed().as_secs())
+    }
+
+    fn max_at(&self, second: u64) -> u64 {
+        let slots = self.slots.lock().unwrap_or_else(|err| err.into_inner());
+        slots
+            .iter()
+            .filter(|slot| second.saturating_sub(slot.second) < self.window_secs)
+            .map(|slot| slot.max)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 #[derive(Clone)]
 pub struct Metrics {
     pub requests_single: Counter,
@@ -94,11 +174,17 @@ pub struct Metrics {
     pub points_duration: Histogram,
     pub points_returned: Histogram,
     pub points_truncated: Counter,
+    /// Number of addresses per `/rgeocode/multiaddress` request.
+    pub multi_batch_size: Histogram,
+    /// Largest multiaddress batch in the configured window; refreshed from the
+    /// internal window state at scrape time so it expires without traffic.
+    pub multi_batch_size_max: IntGauge,
+    multi_batch_window: Arc<WindowedMax>,
     registry: Registry,
 }
 
 impl Metrics {
-    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(metrics_window_seconds: u64) -> Result<Self, Box<dyn std::error::Error>> {
         let registry = Registry::new();
 
         let mut single_opts =
@@ -254,6 +340,27 @@ impl Metrics {
         )?;
         registry.register(Box::new(points_truncated.clone()))?;
 
+        let multi_batch_size = Histogram::with_opts(
+            HistogramOpts::new(
+                "rgeocode_multiaddress_batch_size",
+                "Number of addresses per /rgeocode/multiaddress request",
+            )
+            .buckets(vec![
+                1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0,
+                10000.0, 25000.0, 50000.0, 100000.0,
+            ]),
+        )?;
+        registry.register(Box::new(multi_batch_size.clone()))?;
+
+        let multi_batch_size_max = IntGauge::with_opts(Opts::new(
+            "rgeocode_multiaddress_batch_size_max",
+            format!(
+                "Largest /rgeocode/multiaddress batch observed in the last \
+                 {metrics_window_seconds} seconds"
+            ),
+        ))?;
+        registry.register(Box::new(multi_batch_size_max.clone()))?;
+
         Ok(Self {
             requests_single,
             requests_multi,
@@ -276,11 +383,24 @@ impl Metrics {
             points_duration,
             points_returned,
             points_truncated,
+            multi_batch_size,
+            multi_batch_size_max,
+            multi_batch_window: Arc::new(WindowedMax::new(metrics_window_seconds)),
             registry,
         })
     }
 
+    /// Records the size of one `/rgeocode/multiaddress` request.
+    pub fn observe_multi_batch(&self, size: usize) {
+        self.multi_batch_size.observe(size as f64);
+        self.multi_batch_window.observe(size as u64);
+    }
+
     pub fn encode(&self) -> Result<String, Box<dyn std::error::Error>> {
+        // Sliding-window gauges are refreshed per scrape so they expire even
+        // when no request updates them.
+        self.multi_batch_size_max
+            .set(self.multi_batch_window.max() as i64);
         let encoder = TextEncoder::new();
         let metric_families = self.registry.gather();
         let mut buffer = Vec::new();
@@ -295,7 +415,8 @@ impl Metrics {
 
 /// GET /rgeocode/address/{lat}/{lon}
 pub async fn rgeocode_handler(
-    state: web::types::State<Arc<AppState>>,
+    state: &AppState,
+    _: (),
     path: web::types::Path<(String, String)>,
 ) -> HttpResponse {
     state.metrics.requests_single.inc();
@@ -313,17 +434,19 @@ pub async fn rgeocode_handler(
 
     match state.geocoder.find(lat, lon) {
         Some(info) => HttpResponse::Ok().json(&info),
-        None => HttpResponse::NoContent().finish(),
+        None => HttpResponse::NoContent().build(),
     }
 }
 
 /// POST /rgeocode/multiaddress — JSON array of [lat, lon] pairs.
 pub async fn rgeocode_multi_handler(
-    state: web::types::State<Arc<AppState>>,
+    state: &AppState,
+    _: (),
     body: web::types::Json<Vec<[f64; 2]>>,
 ) -> HttpResponse {
     state.metrics.requests_multi.inc();
     let points = body.into_inner();
+    state.metrics.observe_multi_batch(points.len());
     state.metrics.addresses_total.inc_by(points.len() as f64);
 
     let geocoder = state.geocoder.clone();
@@ -373,12 +496,12 @@ fn serialize_results(
 }
 
 /// GET /metrics — Prometheus text format.
-pub async fn metrics_handler(state: web::types::State<Arc<AppState>>) -> HttpResponse {
+pub async fn metrics_handler(state: &AppState, _: ()) -> HttpResponse {
     match state.metrics.encode() {
         Ok(text) => HttpResponse::Ok()
             .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
             .body(text),
-        Err(_) => HttpResponse::InternalServerError().finish(),
+        Err(_) => HttpResponse::InternalServerError().build(),
     }
 }
 
@@ -421,9 +544,10 @@ pub struct GeocodeResponseItem {
 }
 
 pub async fn fgeocode_handle(
-    state: web::types::State<Arc<AppState>>,
+    state: &AppState,
+    _: (),
     web::types::Query(query_params): web::types::Query<GeocodeQueryRequest>,
-) -> impl web::Responder {
+) -> impl web::Responder<AppState> {
     state.metrics.fgeocode_requests.inc();
 
     if query_params.q.as_deref().map_or(0, str::len) > MAX_QUERY_LEN {
@@ -475,7 +599,7 @@ pub async fn fgeocode_handle(
     // Do not block an ntex worker while the index builds: answer 503 and let
     // the client retry. A blocking `wait()` here would let a burst of forward
     // requests occupy every worker and stall reverse geocoding too.
-    let forward_geocoder = match forward_geocoder(&state) {
+    let forward_geocoder = match forward_geocoder(state) {
         Ok(geocoder) => geocoder,
         Err(response) => return response,
     };
@@ -541,16 +665,17 @@ pub struct AutocompleteResponse {
 }
 
 pub async fn fgeocode_autocomplete_handle(
-    state: web::types::State<Arc<AppState>>,
+    state: &AppState,
+    _: (),
     web::types::Query(query_params): web::types::Query<AutocompleteQueryRequest>,
-) -> impl web::Responder {
+) -> impl web::Responder<AppState> {
     state.metrics.fgeocode_suggest_requests.inc();
 
     if query_params.q.len() > MAX_QUERY_LEN {
         return HttpResponse::BadRequest().body("query too long");
     }
 
-    let forward_geocoder = match forward_geocoder(&state) {
+    let forward_geocoder = match forward_geocoder(state) {
         Ok(geocoder) => geocoder,
         Err(response) => return response,
     };
@@ -630,7 +755,8 @@ fn parse_bbox(value: &str) -> Result<BBox, String> {
 /// `GET /roadgraph/box` — road graph edges intersecting a bounding box as a
 /// GeoJSON FeatureCollection, with endpoint node features.
 pub async fn roadgraph_box_handler(
-    state: web::types::State<Arc<AppState>>,
+    state: &AppState,
+    _: (),
     web::types::Query(query_params): web::types::Query<RoadGraphQuery>,
 ) -> HttpResponse {
     state.metrics.roadgraph_requests.inc();
@@ -822,7 +948,8 @@ fn validate_points_query(query: PointsQuery) -> Result<PointsRequest, &'static s
 /// GeoJSON FeatureCollection, ordered nearest first, with the total number of
 /// matches and a truncation flag.
 pub async fn rgeocode_points_handler(
-    state: web::types::State<Arc<AppState>>,
+    state: &AppState,
+    _: (),
     web::types::Query(query_params): web::types::Query<PointsQuery>,
 ) -> HttpResponse {
     state.metrics.points_requests.inc();
@@ -1147,28 +1274,28 @@ mod cache_date_tests {
 
     /// App state over a synthetic cache; `test_cache::build_cache` writes the
     /// `2024-01-01T00:00:00Z` timestamp the middleware must advertise.
-    fn test_state() -> Arc<AppState> {
+    fn test_state() -> AppState {
         let strings = [""];
         let points = [(0.0, 0.0, point_payload(0, 0, 0, 0, 0, 10, 1))];
         let geocoder =
             Geocoder::load(open_cache(&build_cache(&points, &strings, &[])), 0.01).expect("load");
 
-        Arc::new(AppState {
+        AppState {
             geocoder: Arc::new(geocoder),
             forward_geocoder: Arc::new(OnceLock::new()),
             road_graph: None,
-            metrics: Metrics::new().expect("metrics"),
-        })
+            metrics: Metrics::new(300).expect("metrics"),
+        }
     }
 
     /// Serves `/metrics` through `middleware` and returns the response status
     /// and the `X-Cache-Date` header.
     async fn served_cache_date(middleware: DefaultHeaders) -> (StatusCode, Option<String>) {
-        let app = test::init_service(
-            App::new()
-                .state(test_state())
+        let app = test::init_service_st(
+            test_state(),
+            App::<AppState>::new()
                 .middleware(middleware)
-                .route("/metrics", web::get().to(metrics_handler)),
+                .route("/metrics", web::get().to_with_state(metrics_handler)),
         )
         .await;
 
@@ -1239,7 +1366,7 @@ mod points_tests {
 
     /// App state over a synthetic cache with two points near the origin (a
     /// building and a road) and one far away.
-    fn test_state() -> Arc<AppState> {
+    fn test_state() -> AppState {
         let strings = ["", "Main", "7", "Town"];
         let points = [
             (0.001, 0.001, point_payload(0, 1, 2, 3, 0, 10, 1)),
@@ -1249,19 +1376,21 @@ mod points_tests {
         let geocoder =
             Geocoder::load(open_cache(&build_cache(&points, &strings, &[])), 0.01).expect("load");
 
-        Arc::new(AppState {
+        AppState {
             geocoder: Arc::new(geocoder),
             forward_geocoder: Arc::new(OnceLock::new()),
             road_graph: None,
-            metrics: Metrics::new().expect("metrics"),
-        })
+            metrics: Metrics::new(300).expect("metrics"),
+        }
     }
 
     async fn get(uri: &str) -> (StatusCode, String) {
-        let app = test::init_service(
-            App::new()
-                .state(test_state())
-                .route("/rgeocode/points", web::get().to(rgeocode_points_handler)),
+        let app = test::init_service_st(
+            test_state(),
+            App::<AppState>::new().route(
+                "/rgeocode/points",
+                web::get().to_with_state(rgeocode_points_handler),
+            ),
         )
         .await;
 
@@ -1371,5 +1500,117 @@ mod points_tests {
         assert!(request.filter.matches(GeoObjectKind::Building));
         assert!(request.filter.matches(GeoObjectKind::Road));
         assert!(!request.filter.matches(GeoObjectKind::Area));
+    }
+}
+
+#[cfg(test)]
+mod multi_batch_metrics_tests {
+    use super::*;
+    use crate::test_cache::{build_cache, open_cache, point_payload};
+    use ntex::http::StatusCode;
+    use ntex::web::{test, App};
+
+    fn test_state() -> AppState {
+        let strings = [""];
+        let points = [(0.0, 0.0, point_payload(0, 0, 0, 0, 0, 10, 1))];
+        let geocoder =
+            Geocoder::load(open_cache(&build_cache(&points, &strings, &[])), 0.01).expect("load");
+
+        AppState {
+            geocoder: Arc::new(geocoder),
+            forward_geocoder: Arc::new(OnceLock::new()),
+            road_graph: None,
+            metrics: Metrics::new(300).expect("metrics"),
+        }
+    }
+
+    #[ntex::test]
+    async fn records_multiaddress_batch_metrics() {
+        let app = test::init_service_st(
+            test_state(),
+            App::<AppState>::new()
+                .route(
+                    "/rgeocode/multiaddress",
+                    web::post().to_with_state(rgeocode_multi_handler),
+                )
+                .route("/metrics", web::get().to_with_state(metrics_handler)),
+        )
+        .await;
+
+        let req = test::TestRequest::post()
+            .uri("/rgeocode/multiaddress")
+            .header(header::CONTENT_TYPE, "application/json")
+            .payload("[[0,0],[0,0],[0,0]]")
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let req = test::TestRequest::get().uri("/metrics").to_request();
+        let resp = test::call_service(&app, req).await;
+        let body = test::read_body(resp).await;
+        let body = std::str::from_utf8(&body).expect("metrics are UTF-8");
+
+        assert!(
+            body.contains("rgeocode_multiaddress_batch_size_max 3"),
+            "batch max gauge missing: {body}"
+        );
+        assert!(
+            body.contains("rgeocode_multiaddress_batch_size_count 1"),
+            "batch histogram count missing: {body}"
+        );
+        assert!(
+            body.contains("rgeocode_multiaddress_batch_size_sum 3"),
+            "batch histogram sum missing: {body}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod windowed_max_tests {
+    use super::WindowedMax;
+
+    #[test]
+    fn keeps_the_max_within_the_window() {
+        let window = WindowedMax::new(10);
+        window.observe_at(1, 5);
+        window.observe_at(1, 7);
+        window.observe_at(2, 3);
+        assert_eq!(
+            window.max_at(2),
+            7,
+            "same-second samples keep the larger value"
+        );
+        assert_eq!(window.max_at(3), 7);
+    }
+
+    #[test]
+    fn expires_observations_older_than_the_window() {
+        let window = WindowedMax::new(10);
+        window.observe_at(1, 50);
+
+        assert_eq!(window.max_at(1), 50);
+        assert_eq!(window.max_at(10), 50, "age 9 is still inside the window");
+        assert_eq!(window.max_at(11), 0, "age 10 has expired");
+
+        window.observe_at(11, 4);
+        assert_eq!(window.max_at(12), 4);
+    }
+
+    #[test]
+    fn reusing_a_slot_drops_its_previous_second() {
+        let window = WindowedMax::new(10);
+        window.observe_at(5, 100);
+        window.observe_at(15, 2);
+
+        assert_eq!(window.max_at(15), 2);
+    }
+
+    #[test]
+    fn a_one_second_window_keeps_only_the_current_second() {
+        let window = WindowedMax::new(1);
+        window.observe_at(1, 9);
+        window.observe_at(1, 3);
+        assert_eq!(window.max_at(1), 9);
+        assert_eq!(window.max_at(2), 0);
     }
 }

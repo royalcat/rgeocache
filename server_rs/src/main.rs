@@ -5,7 +5,7 @@ use std::thread;
 use clap::Parser;
 use ntex::http::HttpServiceConfig;
 use ntex::io::IoConfig;
-use ntex::web::{HttpServer, WebAppConfig};
+use ntex::web::{self, WebAppConfig};
 use ntex::SharedCfg;
 
 use rgeocache_server::cache::CacheFile;
@@ -33,6 +33,12 @@ struct Args {
     /// Maximum request body size in bytes (default: 32 MiB)
     #[arg(long, default_value_t = 64 * 1024 * 1024)]
     max_request_size: usize,
+
+    /// Time window, in seconds, for the multiaddress batch-size maximum metric
+    ///
+    /// Clamped to `1..=3600`.
+    #[arg(long, default_value_t = 300)]
+    metrics_window_seconds: u64,
 
     /// Directory for the forward geocoder index
     ///
@@ -77,7 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => log::info!("Cache has no road graph section; /roadgraph/box will answer 503"),
     }
 
-    let metrics = server::Metrics::new()?;
+    let metrics = server::Metrics::new(args.metrics_window_seconds.clamp(1, 3600))?;
 
     if let Some(dir) = &args.index_dir {
         forward_geocoder::validate_index_dir(dir)
@@ -125,79 +131,87 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = forward_geocoder_once_clone.set(result);
     });
 
-    let state = Arc::new(server::AppState {
+    let state = server::AppState {
         geocoder,
         forward_geocoder: forward_geocoder_once,
         road_graph: road_graph.map(Arc::new),
         metrics,
-    });
+    };
 
     log::info!("Starting server on {}", args.listen);
 
     let max_request_size = args.max_request_size;
+    // ntex 4 reads extractor configuration, such as the JSON body limit, from
+    // `WebAppConfig`; keeping it in app state would silently fall back to the
+    // 32 KiB default.
+    let shared_cfg = SharedCfg::new("rgeocache")
+        .add(IoConfig::default())
+        .add(HttpServiceConfig::default())
+        .add(
+            WebAppConfig::default()
+                .set_value(ntex::web::types::JsonConfig::default().limit(max_request_size)),
+        );
 
-    let mut srv = HttpServer::new(async move || {
-        let app = ntex::web::App::new()
-            .state(state.clone())
-            .middleware(server::cache_date_headers(
-                &state.geocoder.cache.date_created,
-            ))
-            .state(ntex::web::types::JsonConfig::default().limit(max_request_size))
-            .route(
-                "/rgeocode/address/{lat}/{lon}",
-                ntex::web::get().to(server::rgeocode_handler),
-            )
-            .route(
-                "/rgeocode/multiaddress",
-                ntex::web::post().to(server::rgeocode_multi_handler),
-            )
-            .route(
-                "/rgeocode/points",
-                ntex::web::get().to(server::rgeocode_points_handler),
-            )
-            .route(
-                "/fgeocode/search",
-                ntex::web::get().to(server::fgeocode_handle),
-            )
-            .route(
-                "/fgeocode/autocomplete",
-                ntex::web::get().to(server::fgeocode_autocomplete_handle),
-            )
-            .route(
-                "/roadgraph/box",
-                ntex::web::get().to(server::roadgraph_box_handler),
+    let mut srv = web::server_with_config(
+        async move || Ok::<_, std::io::Error>(state.clone()),
+        async move |state: &server::AppState| {
+            let app = web::App::<server::AppState>::new()
+                .middleware(server::cache_date_headers(
+                    &state.geocoder.cache.date_created,
+                ))
+                .route(
+                    "/rgeocode/address/{lat}/{lon}",
+                    web::get().to_with_state(server::rgeocode_handler),
+                )
+                .route(
+                    "/rgeocode/multiaddress",
+                    web::post().to_with_state(server::rgeocode_multi_handler),
+                )
+                .route(
+                    "/rgeocode/points",
+                    web::get().to_with_state(server::rgeocode_points_handler),
+                )
+                .route(
+                    "/fgeocode/search",
+                    web::get().to_with_state(server::fgeocode_handle),
+                )
+                .route(
+                    "/fgeocode/autocomplete",
+                    web::get().to_with_state(server::fgeocode_autocomplete_handle),
+                )
+                .route(
+                    "/roadgraph/box",
+                    web::get().to_with_state(server::roadgraph_box_handler),
+                );
+            // The demo pages are a non-default feature: without them the routes do
+            // not exist and the handlers are not compiled in.
+            #[cfg(feature = "demo-page")]
+            let app = app.route(
+                "/fgeocode/demo",
+                web::get().to(server::fgeocode_demo_handle),
             );
-        // The demo pages are a non-default feature: without them the routes do
-        // not exist and the handlers are not compiled in.
-        #[cfg(feature = "demo-page")]
-        let app = app.route(
-            "/fgeocode/demo",
-            ntex::web::get().to(server::fgeocode_demo_handle),
-        );
-        #[cfg(feature = "demo-page")]
-        let app = app.route(
-            "/roadgraph/demo",
-            ntex::web::get().to(server::roadgraph_demo_handle),
-        );
-        #[cfg(feature = "demo-page")]
-        let app = app.route(
-            "/rgeocode/demo",
-            ntex::web::get().to(server::rgeocode_demo_handle),
-        );
-        app.route("/metrics", ntex::web::get().to(server::metrics_handler))
-    })
-    .config(
-        SharedCfg::new("rgeocache")
-            .add(IoConfig::default())
-            .add(HttpServiceConfig::default())
-            .add(WebAppConfig::default()),
+            #[cfg(feature = "demo-page")]
+            let app = app.route(
+                "/roadgraph/demo",
+                web::get().to(server::roadgraph_demo_handle),
+            );
+            #[cfg(feature = "demo-page")]
+            let app = app.route(
+                "/rgeocode/demo",
+                web::get().to(server::rgeocode_demo_handle),
+            );
+            app.route(
+                "/metrics",
+                web::get().to_with_state(server::metrics_handler),
+            )
+        },
     );
 
     if let Some(w) = args.workers {
         srv = srv.workers(w);
     }
 
-    srv.bind(&args.listen)?.run().await?;
+    srv.bind(&args.listen, shared_cfg)?.run().await?;
 
     Ok(())
 }

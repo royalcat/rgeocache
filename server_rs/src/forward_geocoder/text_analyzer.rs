@@ -62,10 +62,11 @@ mod tests {
         assert_eq!(resolve_stemmer_algorithm("ru-RU"), Some(Algorithm::Russian));
         assert_eq!(resolve_stemmer_algorithm("ru_RU"), Some(Algorithm::Russian));
         assert_eq!(resolve_stemmer_algorithm("EN"), Some(Algorithm::English));
-        // Unsupported / absent locales must not be guessed at.
+        // Unsupported / absent locales must not be guessed at. `uk` is
+        // supported by frostem's Ukrainian stemmer (unlike `kk`).
         assert_eq!(resolve_stemmer_algorithm(""), None);
         assert_eq!(resolve_stemmer_algorithm("official"), None);
-        assert_eq!(resolve_stemmer_algorithm("uk"), None);
+        assert_eq!(resolve_stemmer_algorithm("uk"), Some(Algorithm::Ukrainian));
         assert_eq!(resolve_stemmer_algorithm("kk"), None);
     }
 }
