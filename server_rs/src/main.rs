@@ -30,6 +30,13 @@ struct Args {
     #[arg(long)]
     workers: Option<usize>,
 
+    /// Number of threads that resolve `/rgeocode/multiaddress` batches
+    ///
+    /// Defaults to `--workers` when given, otherwise the number of available
+    /// CPUs.
+    #[arg(long)]
+    geo_threads: Option<usize>,
+
     /// Maximum request body size in bytes (default: 32 MiB)
     #[arg(long, default_value_t = 64 * 1024 * 1024)]
     max_request_size: usize,
@@ -71,6 +78,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?);
 
     let geocoder = Arc::new(geocoder::Geocoder::load(cache.clone(), args.search_radius)?);
+
+    // Reverse-geocoding batches run on their own pool: rayon's global pool is
+    // used by the forward-index build, and sharing it would let an index build
+    // delay request handling (and a backlog delay the build). Default to the
+    // configured HTTP worker count so `--workers N` means "this process uses N
+    // threads", which is what a container limit is set for.
+    let geo_threads = args
+        .geo_threads
+        .or(args.workers)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        })
+        .max(1);
+    let geo_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(geo_threads)
+        .thread_name(|index| format!("rgeocache-geo-{index}"))
+        .build()
+        .map_err(|err| format!("failed to build the geocoding thread pool: {err}"))?;
+    log::info!("Geocoding pool: {geo_threads} threads");
 
     let road_graph = road_graph::RoadGraph::load(cache.clone())
         .map_err(|err| format!("invalid road graph section: {err}"))?;
@@ -133,6 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = server::AppState {
         geocoder,
+        geo_pool: Arc::new(geo_pool),
         forward_geocoder: forward_geocoder_once,
         road_graph: road_graph.map(Arc::new),
         metrics,
@@ -149,7 +178,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add(HttpServiceConfig::default())
         .add(
             WebAppConfig::default()
-                .set_value(ntex::web::types::JsonConfig::default().limit(max_request_size)),
+                .set_value(ntex::web::types::JsonConfig::default().limit(max_request_size))
+                // `/rgeocode/multiaddress` reads its body as raw bytes so
+                // deserialization can run on a blocking thread; the extractor
+                // caps the body through this config (256 KiB otherwise).
+                .set_value(ntex::web::types::PayloadConfig::new(max_request_size)),
         );
 
     let mut srv = web::server_with_config(

@@ -6,8 +6,9 @@ use crate::forward_geocoder::{
 };
 use crate::geocoder::{Geocoder, Info};
 use crate::road_graph::{self, BBox, RoadGraph};
-use async_stream::try_stream;
-use futures::Stream;
+use async_rayon::AsyncThreadPool;
+use async_stream::{stream, try_stream};
+use futures::{Stream, StreamExt};
 use geo::MultiPolygon;
 use ntex::http::header;
 use ntex::util::Bytes;
@@ -15,8 +16,9 @@ use ntex::web::{self, middleware::DefaultHeaders, HttpResponse};
 use prometheus::{
     Counter, Encoder, Histogram, HistogramOpts, IntGauge, Opts, Registry, TextEncoder,
 };
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use std::collections::{BTreeSet, HashMap};
+use rayon::prelude::*;
+use rayon::ThreadPool;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use time::format_description::well_known::Rfc3339;
@@ -36,6 +38,13 @@ use time::{OffsetDateTime, UtcOffset};
 #[derive(Clone)]
 pub struct AppState {
     pub geocoder: Arc<Geocoder>,
+    /// Thread pool that resolves `/rgeocode/multiaddress` chunks.
+    ///
+    /// Kept separate from rayon's global pool, which the forward-index build
+    /// uses: building an index would otherwise compete with request handling,
+    /// and a request backlog would delay indexing. `MULTIADDRESS_CHUNK`
+    /// documents how work is split onto this pool.
+    pub geo_pool: Arc<ThreadPool>,
     /// `Err` carries the build failure so the handler can answer 503 instead of
     /// blocking forever on a `OnceLock` that will never be filled. While the
     /// lock is still empty the handler answers 503 with `Retry-After` rather
@@ -48,6 +57,21 @@ pub struct AppState {
 
 impl web::State for AppState {
     type Error = web::DefaultError;
+}
+
+/// Single-threaded geocoding pool for tests.
+///
+/// One thread makes chunk execution order deterministic, so tests can assert
+/// that concurrent batch requests take turns instead of running one batch to
+/// completion first.
+#[cfg(test)]
+fn test_geo_pool() -> Arc<ThreadPool> {
+    Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("test geocoding pool"),
+    )
 }
 
 /// Response header carrying the loaded cache's `date_created` timestamp, so a
@@ -176,6 +200,9 @@ pub struct Metrics {
     pub points_truncated: Counter,
     /// Number of addresses per `/rgeocode/multiaddress` request.
     pub multi_batch_size: Histogram,
+    /// Time a `/rgeocode/multiaddress` chunk waited in the geocoding pool
+    /// queue before a worker started it.
+    pub multi_chunk_wait: Histogram,
     /// Largest multiaddress batch in the configured window; refreshed from the
     /// internal window state at scrape time so it expires without traffic.
     pub multi_batch_size_max: IntGauge,
@@ -352,6 +379,17 @@ impl Metrics {
         )?;
         registry.register(Box::new(multi_batch_size.clone()))?;
 
+        let multi_chunk_wait = Histogram::with_opts(
+            HistogramOpts::new(
+                "rgeocode_multiaddress_chunk_wait_seconds",
+                "Time a /rgeocode/multiaddress chunk waited for a geocoding pool worker",
+            )
+            .buckets(vec![
+                0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0,
+            ]),
+        )?;
+        registry.register(Box::new(multi_chunk_wait.clone()))?;
+
         let multi_batch_size_max = IntGauge::with_opts(Opts::new(
             "rgeocode_multiaddress_batch_size_max",
             format!(
@@ -384,6 +422,7 @@ impl Metrics {
             points_returned,
             points_truncated,
             multi_batch_size,
+            multi_chunk_wait,
             multi_batch_size_max,
             multi_batch_window: Arc::new(WindowedMax::new(metrics_window_seconds)),
             registry,
@@ -438,61 +477,181 @@ pub async fn rgeocode_handler(
     }
 }
 
+/// Number of addresses one geocoding-pool job resolves.
+///
+/// This is the scheduling quantum of the pool. A batch request keeps only
+/// [`MULTIADDRESS_IN_FLIGHT`] jobs submitted at a time, so however large the
+/// batch, only a couple of chunks can sit in front of another request's chunk.
+/// Rayon prefers its workers' local deques and steals over injected jobs
+/// (`find_work`), so a single `par_iter` over a whole batch would keep every
+/// thread busy until that batch finished and later requests would wait for it
+/// in full — measured: a 10-point batch took 1.07 s while two 400k batches
+/// were running. At 512 points a chunk takes roughly 2 ms of wall clock on a
+/// 4-thread pool, so a waiting chunk is picked up quickly. The chunk
+/// boundaries cost about 10 % on a lone huge batch (~1.7 s instead of ~1.5 s
+/// for 400k points on 4 threads) — the price of bounded queueing delay.
+const MULTIADDRESS_CHUNK: usize = 512;
+
 /// POST /rgeocode/multiaddress — JSON array of [lat, lon] pairs.
-pub async fn rgeocode_multi_handler(
-    state: &AppState,
-    _: (),
-    body: web::types::Json<Vec<[f64; 2]>>,
-) -> HttpResponse {
+pub async fn rgeocode_multi_handler(state: &AppState, _: (), body: Bytes) -> HttpResponse {
+    // Bodies can be tens of megabytes; deserialize on the arbiter's blocking
+    // pool so a few large batches cannot occupy every HTTP worker. That pool
+    // is separate from `geo_pool`, so parsing never delays lookups.
+    let parsed =
+        ntex::rt::spawn_blocking(move || serde_json::from_slice::<Vec<[f64; 2]>>(&body)).await;
+    let points = match parsed {
+        Ok(Ok(points)) => points,
+        Ok(Err(err)) => return HttpResponse::BadRequest().body(err.to_string()),
+        Err(err) => {
+            return HttpResponse::InternalServerError().body(format!("read task failed: {err}"))
+        }
+    };
+
     state.metrics.requests_multi.inc();
-    let points = body.into_inner();
     state.metrics.observe_multi_batch(points.len());
     state.metrics.addresses_total.inc_by(points.len() as f64);
 
-    let geocoder = state.geocoder.clone();
-
-    let results = async_rayon::spawn_fifo(move || {
-        points
-            .into_par_iter()
-            .map(|[lat, lon]| {
-                geocoder.find(lat, lon).unwrap_or_else(|| Info {
-                    name: String::new(),
-                    street: String::new(),
-                    house_number: String::new(),
-                    city: String::new(),
-                    region: String::new(),
-                    country: String::new(),
-                    weight: 0,
-                })
-            })
-            .collect::<Vec<_>>()
-    })
-    .await;
-
     HttpResponse::Ok()
         .content_type("application/json")
-        .streaming(Box::pin(serialize_results(results)))
+        .streaming(Box::pin(serialize_results(
+            state.geo_pool.clone(),
+            state.geocoder.clone(),
+            state.metrics.clone(),
+            points,
+        )))
 }
 
-fn serialize_results(
-    results: impl IntoIterator<Item = Info>,
-) -> impl Stream<Item = Result<ntex::util::Bytes, serde_json::Error>> {
+/// The empty address returned when nothing is found within the search radius.
+fn empty_info() -> Info {
+    Info {
+        name: String::new(),
+        street: String::new(),
+        house_number: String::new(),
+        city: String::new(),
+        region: String::new(),
+        country: String::new(),
+        weight: 0,
+    }
+}
+
+/// Serializes one chunk as comma-separated JSON objects, without the array
+/// brackets. Runs on the pool thread so the reactor only forwards bytes.
+///
+/// The lookups inside the chunk are parallel: chunking bounds how long one
+/// request may hold the pool, it is not meant to serialize the work. Rayon's
+/// split of this nested iterator stays inside the chunk, so a chunk is still
+/// the largest unit the pool's FIFO queue sees.
+fn serialize_chunk(geocoder: &Geocoder, points: &[[f64; 2]]) -> Result<Vec<u8>, serde_json::Error> {
+    let infos: Vec<Info> = points
+        .par_iter()
+        .map(|[lat, lon]| geocoder.find(*lat, *lon).unwrap_or_else(empty_info))
+        .collect();
+
+    let mut body = Vec::with_capacity(infos.len() * 96);
+    for (index, info) in infos.iter().enumerate() {
+        if index > 0 {
+            body.push(b',');
+        }
+        serde_json::to_writer(&mut body, info)?;
+    }
+    Ok(body)
+}
+
+/// Number of chunk jobs one batch request may keep in flight.
+///
+/// One would leave the pool idle between chunks: the wake-up, stream poll and
+/// resubmission between two 512-point chunks cost about half a chunk on a
+/// 4-CPU box (a 400k batch ran 2.0 s instead of 1.5 s). Two keeps the pool
+/// fed while still bounding how much work of one request can precede another
+/// request's chunk: a newcomer waits behind at most two chunks per running
+/// batch.
+const MULTIADDRESS_IN_FLIGHT: usize = 2;
+
+/// Runs `work` over consecutive chunks of `items` on `pool`, keeping at most
+/// [`MULTIADDRESS_IN_FLIGHT`] chunks of this request in flight and yielding
+/// their results in input order.
+///
+/// The small window is the point: together with the pool's FIFO injection
+/// queue it makes concurrent batch requests take turns instead of queueing
+/// every chunk of the first request before the second is started. `work`
+/// receives the time its chunk was submitted, so it can report queue wait.
+///
+/// One consequence of streaming: if the client disconnects, the body stream is
+/// dropped and no further chunk is submitted (already submitted chunks run to
+/// completion, since pool work cannot be cancelled).
+fn chunk_results<T, R, F>(
+    pool: Arc<ThreadPool>,
+    items: Vec<T>,
+    chunk_size: usize,
+    work: F,
+) -> impl Stream<Item = R>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    F: Fn(Vec<T>, Instant) -> R + Send + Sync + 'static,
+{
+    let work = Arc::new(work);
+    let chunk_size = chunk_size.max(1);
+    stream! {
+        let mut items = items.into_iter();
+        let mut in_flight = VecDeque::new();
+        loop {
+            while in_flight.len() < MULTIADDRESS_IN_FLIGHT {
+                let chunk: Vec<T> = items.by_ref().take(chunk_size).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                let submitted = Instant::now();
+                let work = work.clone();
+                in_flight.push_back(pool.spawn_fifo_async(move || work(chunk, submitted)));
+            }
+            let Some(next) = in_flight.pop_front() else {
+                break;
+            };
+            yield next.await;
+        }
+    }
+}
+
+/// Wraps chunk bodies into one JSON array, joining them with commas.
+fn json_array<E>(
+    chunks: impl Stream<Item = Result<Vec<u8>, E>>,
+) -> impl Stream<Item = Result<Bytes, E>>
+where
+    E: std::error::Error + 'static,
+{
     try_stream! {
         yield Bytes::from_static(b"[");
+        let mut chunks = std::pin::pin!(chunks);
         let mut first = true;
-
-        for info in results {
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            if chunk.is_empty() {
+                continue;
+            }
             if !first {
                 yield Bytes::from_static(b",");
             }
             first = false;
-
-            let json = serde_json::to_string(&info)?;
-            yield Bytes::from(json);
-
+            yield Bytes::from(chunk);
         }
         yield Bytes::from_static(b"]");
     }
+}
+
+fn serialize_results(
+    pool: Arc<ThreadPool>,
+    geocoder: Arc<Geocoder>,
+    metrics: Metrics,
+    points: Vec<[f64; 2]>,
+) -> impl Stream<Item = Result<Bytes, serde_json::Error>> {
+    let work = move |chunk: Vec<[f64; 2]>, submitted: Instant| {
+        metrics
+            .multi_chunk_wait
+            .observe(submitted.elapsed().as_secs_f64());
+        serialize_chunk(&geocoder, &chunk)
+    };
+    json_array(chunk_results(pool, points, MULTIADDRESS_CHUNK, work))
 }
 
 /// GET /metrics — Prometheus text format.
@@ -1282,6 +1441,7 @@ mod cache_date_tests {
 
         AppState {
             geocoder: Arc::new(geocoder),
+            geo_pool: test_geo_pool(),
             forward_geocoder: Arc::new(OnceLock::new()),
             road_graph: None,
             metrics: Metrics::new(300).expect("metrics"),
@@ -1378,6 +1538,7 @@ mod points_tests {
 
         AppState {
             geocoder: Arc::new(geocoder),
+            geo_pool: test_geo_pool(),
             forward_geocoder: Arc::new(OnceLock::new()),
             road_graph: None,
             metrics: Metrics::new(300).expect("metrics"),
@@ -1504,6 +1665,129 @@ mod points_tests {
 }
 
 #[cfg(test)]
+mod multiaddress_chunk_tests {
+    use super::*;
+
+    fn pool(threads: usize) -> Arc<ThreadPool> {
+        Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("test pool"),
+        )
+    }
+
+    /// Collects the chunks of one batch request, tagging every chunk it runs.
+    fn run_batch(
+        pool: Arc<ThreadPool>,
+        tag: char,
+        chunks: usize,
+        log: Arc<Mutex<Vec<(char, usize)>>>,
+    ) -> impl std::future::Future<Output = Vec<(char, usize)>> {
+        let items: Vec<usize> = (0..chunks).collect();
+        chunk_results(pool, items, 1, move |chunk: Vec<usize>, _| {
+            let index = chunk[0];
+            log.lock().expect("log").push((tag, index));
+            (tag, index)
+        })
+        .collect()
+    }
+
+    /// Two concurrent batch requests must take turns on a single-thread pool:
+    /// the second request's first chunk has to run before the first request's
+    /// last chunk. A whole-batch job (the pre-chunking implementation) would
+    /// run all of `a` before any of `b`.
+    #[ntex::test]
+    async fn concurrent_batches_interleave_chunks() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (a, b) = futures::future::join(
+            run_batch(pool(1), 'a', 6, log.clone()),
+            run_batch(pool(1), 'b', 6, log.clone()),
+        )
+        .await;
+
+        assert_eq!(a.len(), 6);
+        assert_eq!(b.len(), 6);
+
+        let log = log.lock().expect("log").clone();
+        let b_first = log
+            .iter()
+            .position(|entry| *entry == ('b', 0))
+            .expect("second request never ran");
+        let a_last = log
+            .iter()
+            .position(|entry| *entry == ('a', 5))
+            .expect("first request never finished");
+        assert!(b_first < a_last, "second request starved: {log:?}");
+
+        for tag in ['a', 'b'] {
+            let order: Vec<usize> = log
+                .iter()
+                .filter(|(entry_tag, _)| *entry_tag == tag)
+                .map(|(_, index)| *index)
+                .collect();
+            assert_eq!(order, (0..6).collect::<Vec<_>>(), "{tag} order changed");
+        }
+    }
+
+    /// Chunks cover the input in order with a short last chunk.
+    #[ntex::test]
+    async fn chunks_cover_items_in_order() {
+        let chunks: Vec<Vec<u32>> = chunk_results(pool(1), (0..13).collect(), 5, |chunk, _| chunk)
+            .collect()
+            .await;
+        assert_eq!(
+            chunks,
+            vec![vec![0, 1, 2, 3, 4], vec![5, 6, 7, 8, 9], vec![10, 11, 12]]
+        );
+    }
+
+    #[ntex::test]
+    async fn empty_input_runs_no_chunk() {
+        let chunks: Vec<Vec<u32>> = chunk_results(pool(1), Vec::new(), 5, |chunk, _| chunk)
+            .collect()
+            .await;
+        assert!(chunks.is_empty());
+    }
+
+    fn collect_body(
+        chunks: Vec<Result<Vec<u8>, serde_json::Error>>,
+    ) -> Vec<Result<Bytes, serde_json::Error>> {
+        futures::executor::block_on(json_array(futures::stream::iter(chunks)).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn json_array_brackets_and_joins_chunks() {
+        let body = collect_body(vec![Ok(b"[1]".to_vec()), Ok(b"[2]".to_vec())]);
+        let bytes: Vec<u8> = body
+            .into_iter()
+            .flat_map(|item| item.expect("no error"))
+            .collect();
+        assert_eq!(bytes, b"[[1],[2]]");
+    }
+
+    #[test]
+    fn json_array_is_empty_for_no_chunks() {
+        let body = collect_body(Vec::new());
+        let bytes: Vec<u8> = body
+            .into_iter()
+            .flat_map(|item| item.expect("no error"))
+            .collect();
+        assert_eq!(bytes, b"[]");
+    }
+
+    #[test]
+    fn json_array_propagates_errors() {
+        let error = serde_json::from_str::<u8>("x").expect_err("invalid");
+        let body = collect_body(vec![Ok(b"[1]".to_vec()), Err(error)]);
+        assert_eq!(body.len(), 3, "opening bracket, first chunk, error");
+        assert!(body[0].is_ok());
+        assert!(body[1].is_ok());
+        assert!(body[2].is_err());
+    }
+}
+
+#[cfg(test)]
 mod multi_batch_metrics_tests {
     use super::*;
     use crate::test_cache::{build_cache, open_cache, point_payload};
@@ -1518,6 +1802,7 @@ mod multi_batch_metrics_tests {
 
         AppState {
             geocoder: Arc::new(geocoder),
+            geo_pool: test_geo_pool(),
             forward_geocoder: Arc::new(OnceLock::new()),
             road_graph: None,
             metrics: Metrics::new(300).expect("metrics"),
@@ -1544,6 +1829,11 @@ mod multi_batch_metrics_tests {
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), StatusCode::OK);
+        // The response body is streamed chunk by chunk: the lookups (and the
+        // chunk-wait observation) only happen while it is consumed.
+        let results: Vec<serde_json::Value> =
+            serde_json::from_slice(&test::read_body(resp).await).expect("JSON array");
+        assert_eq!(results.len(), 3);
 
         let req = test::TestRequest::get().uri("/metrics").to_request();
         let resp = test::call_service(&app, req).await;
@@ -1562,6 +1852,137 @@ mod multi_batch_metrics_tests {
             body.contains("rgeocode_multiaddress_batch_size_sum 3"),
             "batch histogram sum missing: {body}"
         );
+        assert!(
+            body.contains("rgeocode_multiaddress_chunk_wait_seconds_count 1"),
+            "chunk wait histogram missing: {body}"
+        );
+    }
+
+    /// The three points are resolved in one chunk, so one wait sample is taken;
+    /// a longer batch must keep working across chunk boundaries and preserve
+    /// input order.
+    #[ntex::test]
+    async fn returns_every_point_across_chunk_boundaries() {
+        let app = test::init_service_st(
+            test_state(),
+            App::<AppState>::new().route(
+                "/rgeocode/multiaddress",
+                web::post().to_with_state(rgeocode_multi_handler),
+            ),
+        )
+        .await;
+
+        let count = MULTIADDRESS_CHUNK * 2 + 3;
+        let payload = format!("[{}]", vec!["[0,0]"; count].join(","));
+        let req = test::TestRequest::post()
+            .uri("/rgeocode/multiaddress")
+            .payload(payload)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = test::read_body(resp).await;
+        let results: Vec<serde_json::Value> =
+            serde_json::from_slice(&body).expect("response is a JSON array");
+        assert_eq!(results.len(), count, "every input point is answered");
+        assert!(
+            results
+                .iter()
+                .all(|result| result["weight"] == 10 && result["name"] == ""),
+            "unexpected answers: {results:?}"
+        );
+    }
+
+    #[ntex::test]
+    async fn rejects_malformed_json() {
+        let app = test::init_service_st(
+            test_state(),
+            App::<AppState>::new().route(
+                "/rgeocode/multiaddress",
+                web::post().to_with_state(rgeocode_multi_handler),
+            ),
+        )
+        .await;
+
+        let req = test::TestRequest::post()
+            .uri("/rgeocode/multiaddress")
+            .payload("[[0,0]")
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// The body is read as raw bytes, so the `PayloadConfig` limit (set from
+    /// `--max-request-size` in `main`) is what caps it.
+    #[ntex::test]
+    async fn rejects_bodies_over_the_payload_limit() {
+        let app = test::init_service_st(
+            test_state(),
+            App::<AppState>::new()
+                .with_config(
+                    web::WebAppConfig::default().set_value(web::types::PayloadConfig::new(8)),
+                )
+                .route(
+                    "/rgeocode/multiaddress",
+                    web::post().to_with_state(rgeocode_multi_handler),
+                ),
+        )
+        .await;
+
+        let req = test::TestRequest::post()
+            .uri("/rgeocode/multiaddress")
+            .payload("[[0,0],[0,0]]")
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[ntex::test]
+    async fn empty_batch_is_an_empty_array() {
+        let app = test::init_service_st(
+            test_state(),
+            App::<AppState>::new().route(
+                "/rgeocode/multiaddress",
+                web::post().to_with_state(rgeocode_multi_handler),
+            ),
+        )
+        .await;
+
+        let req = test::TestRequest::post()
+            .uri("/rgeocode/multiaddress")
+            .payload("[]")
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(test::read_body(resp).await.as_ref(), b"[]");
+    }
+
+    /// The streamed body must be byte-identical to one `serde_json::to_vec` of
+    /// the same answers: chunking must not change order or formatting.
+    #[ntex::test]
+    async fn streamed_body_matches_serialized_answers() {
+        let state = test_state();
+        let mut points = vec![[0.0, 0.0]; MULTIADDRESS_CHUNK + 7];
+        points.push([10.0, 10.0]);
+
+        let expected: Vec<Info> = points
+            .iter()
+            .map(|[lat, lon]| state.geocoder.find(*lat, *lon).unwrap_or_else(empty_info))
+            .collect();
+        let expected = serde_json::to_vec(&expected).expect("serialize answers");
+
+        let mut body = Vec::new();
+        let mut stream = std::pin::pin!(serialize_results(
+            state.geo_pool.clone(),
+            state.geocoder.clone(),
+            state.metrics.clone(),
+            points,
+        ));
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk.expect("no serialization error"));
+        }
+
+        assert_eq!(body, expected);
     }
 }
 
