@@ -59,6 +59,14 @@ frostem = "2.20261016.4"
 time = { version = "0.3", features = ["parsing", "formatting"] }
 
 
+[dev-dependencies]
+criterion = { version = "0.8", features = ["html_reports", "async_tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+
+[[bench]]
+name = "reverse_geocode"
+harness = false
+
 [build-dependencies]
 buffa-build = "0.9.1"
 
