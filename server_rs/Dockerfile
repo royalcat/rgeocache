@@ -56,6 +56,10 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY proto/ ./proto/
 COPY src/ ./src/
+# Cargo validates the path of the explicitly declared `[[bench]]` target while
+# parsing the manifest, even for `cargo build`; the benchmark itself is not
+# compiled into the image.
+COPY benches/ ./benches/
 # `src/server.rs` embeds `web/fgeocode-demo.html` and
 # `web/roadgraph-demo.html` for the demo pages, so the synced copies of the
 # shared pages have to be part of this context.
