@@ -30,7 +30,6 @@
 use buffa::{Message, MessageView};
 use geo::Centroid;
 use memmap2::Mmap;
-use smallvec::SmallVec;
 use std::sync::Arc;
 use zerocopy::byteorder::little_endian::{F64 as F64LE, I64 as I64LE, U32 as U32LE};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -49,7 +48,6 @@ const KDBH_HEADER_SIZE: usize = 32;
 pub const V2_POINT_DATA_SIZE: usize = 22;
 /// Size of a legacy point record written before the geo type byte was appended.
 pub const V2_LEGACY_POINT_DATA_SIZE: usize = 21;
-const NODE_SIZE: usize = 64;
 
 // ---------------------------------------------------------------------------
 // V2PointData — on-disk point payload (22 bytes, little-endian)
@@ -363,29 +361,40 @@ impl CacheFile {
         (x, y)
     }
 
+    /// Zero-copy view of the original indices for leaf range `[left, right]` inclusive.
+    ///
+    /// The byte-order element types have alignment 1, so the (un-aligned) mmap
+    /// offsets are fine; the cast only needs an exact element count. Returning
+    /// slices avoids the per-leaf `SmallVec` allocation and copy the traversal
+    /// used to pay.
+    #[inline]
+    pub fn leaf_idxs(&self, left: usize, right: usize) -> &[I64LE] {
+        let count = right - left + 1;
+        let start = self.idxs_offset + left * 8;
+        let bytes = &self.mmap[start..start + count * 8];
+        <[I64LE] as FromBytes>::ref_from_bytes_with_elems(bytes, count)
+            .expect("leaf index range within the cache")
+    }
+
+    /// Zero-copy view of the coordinates for leaf range `[left, right]` inclusive,
+    /// as interleaved `(x, y)` pairs (`lon`, `lat`).
+    #[inline]
+    pub fn leaf_coords(&self, left: usize, right: usize) -> &[F64LE] {
+        let count = (right - left + 1) * 2;
+        let start = self.coords_offset + left * 16;
+        let bytes = &self.mmap[start..start + count * 8];
+        <[F64LE] as FromBytes>::ref_from_bytes_with_elems(bytes, count)
+            .expect("leaf coordinate range within the cache")
+    }
+
     /// Batch-read indices and coordinates for leaf range `[left, right]` inclusive.
     ///
-    /// Uses zerocopy `read_from_bytes` for each element — cleaner and equivalently
-    /// fast compared to manual `from_le_bytes`, since the compiler optimizes both
-    /// to direct memory loads on little-endian hardware.
+    /// This is [`Self::leaf_idxs`] + [`Self::leaf_coords`] in one call; both
+    /// borrowed slices point straight into the mmap, so the hot traversal pays
+    /// no allocation or copy.
     #[inline]
-    pub fn read_leaf(
-        &self,
-        left: usize,
-        right: usize,
-    ) -> (SmallVec<I64LE, NODE_SIZE>, SmallVec<F64LE, NODE_SIZE>) {
-        let count = right - left + 1;
-        let mut idxs = SmallVec::with_capacity(count);
-        let mut coords = SmallVec::with_capacity(count * 2);
-
-        for i in left..=right {
-            idxs.push(self.read_idx(i));
-            let (x, y) = self.read_coord(i);
-            coords.push(x);
-            coords.push(y);
-        }
-
-        (idxs, coords)
+    pub fn read_leaf(&self, left: usize, right: usize) -> (&[I64LE], &[F64LE]) {
+        (self.leaf_idxs(left, right), self.leaf_coords(left, right))
     }
 
     /// Read the V2PointData blob for the point at original index `orig_idx`.

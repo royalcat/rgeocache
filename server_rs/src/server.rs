@@ -1700,9 +1700,12 @@ mod multiaddress_chunk_tests {
     #[ntex::test]
     async fn concurrent_batches_interleave_chunks() {
         let log = Arc::new(Mutex::new(Vec::new()));
+        // Both requests must share the one-thread pool; separate pools would
+        // not test interleaving at all and made the assertion timing-flaky.
+        let pool = pool(1);
         let (a, b) = futures::future::join(
-            run_batch(pool(1), 'a', 6, log.clone()),
-            run_batch(pool(1), 'b', 6, log.clone()),
+            run_batch(pool.clone(), 'a', 6, log.clone()),
+            run_batch(pool, 'b', 6, log.clone()),
         )
         .await;
 

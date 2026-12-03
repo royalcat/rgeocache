@@ -30,6 +30,7 @@
 //! Comparisons are only meaningful on the same machine, cache file and page
 //! cache state.
 
+use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -70,6 +71,11 @@ const MISS_COUNT: usize = 1024;
 const BATCH_SMALL: usize = 100;
 const BATCH_LARGE: usize = 10_000;
 
+/// Points sampled from the cache to locate its most densely populated cell.
+const DENSE_SAMPLE_COUNT: usize = 262_144;
+/// Coarse cell size used to find the dense fixture, in degrees.
+const DENSE_CELL_DEGREES: f64 = 0.02;
+
 /// Largest request body accepted by the benchmark app; the server default is
 /// 64 MiB, a 10k-address JSON body is well below that.
 const MAX_REQUEST_SIZE: usize = 32 * 1024 * 1024;
@@ -87,8 +93,16 @@ struct Fixtures {
     border: Vec<Query>,
     /// Coordinates outside every point and border polygon.
     misses: Vec<Query>,
+    /// Hits sampled from the cache's most densely populated coarse cell, the
+    /// urban workload where the pruned traversal pays off most.
+    dense: Vec<Query>,
     batch_small: Vec<Query>,
     batch_large: Vec<Query>,
+    /// Urban batch: all dense-city hits.
+    batch_dense: Vec<Query>,
+    /// Sparse/mixed batch: 60% hits and 40% border-only lookups, the workload
+    /// where country/region containment dominates.
+    batch_border: Vec<Query>,
 }
 
 /// Small deterministic PRNG (xorshift64*), so the benchmark needs no `rand`
@@ -185,6 +199,44 @@ fn build_hits(cache: &CacheFile) -> Vec<Query> {
     queries
 }
 
+/// Hit queries sampled from the most populated coarse cell of the cache.
+///
+/// The uniform `hits` fixture is dominated by sparse road/building points;
+/// this fixture is the urban case where one lookup sees hundreds or thousands
+/// of candidates and the pruned traversal has the most to skip.
+fn build_dense_queries(cache: &CacheFile) -> Vec<Query> {
+    let stride = (cache.num_points / DENSE_SAMPLE_COUNT).max(1);
+    let mut samples = Vec::with_capacity(DENSE_SAMPLE_COUNT);
+    let mut index = 0;
+    while index < cache.num_points {
+        let point = cache.point_at(index);
+        samples.push((point.lon, point.lat));
+        index += stride;
+    }
+
+    let mut cells: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    for (sample_index, &(lon, lat)) in samples.iter().enumerate() {
+        let key = (
+            (lon / DENSE_CELL_DEGREES).floor() as i64,
+            (lat / DENSE_CELL_DEGREES).floor() as i64,
+        );
+        cells.entry(key).or_default().push(sample_index);
+    }
+    let Some(densest) = cells.into_values().max_by_key(|indices| indices.len()) else {
+        return Vec::new();
+    };
+
+    let mut rng = Rng::new(0xd1ce_c0de_5eed_1234);
+    let mut queries = Vec::with_capacity(HIT_COUNT);
+    for _ in 0..HIT_COUNT {
+        let (lon, lat) = samples[densest[rng.below(densest.len())]];
+        let lat = (lat + (rng.next_f64() * 2.0 - 1.0) * 0.005).clamp(-90.0, 90.0);
+        let lon = normalize_lon(lon + (rng.next_f64() * 2.0 - 1.0) * 0.005);
+        queries.push(Query { lat, lon });
+    }
+    queries
+}
+
 /// Coordinates outside every point's search radius but inside a border
 /// polygon, exercising the region/country fallback.
 fn build_border_queries(geocoder: &Geocoder, hits: &[Query]) -> Vec<Query> {
@@ -275,14 +327,32 @@ fn build_fixtures(geocoder: &Geocoder, cache: &CacheFile) -> Fixtures {
 
     let border = build_border_queries(geocoder, &hits);
     let misses = build_misses(geocoder);
+    let dense = build_dense_queries(cache);
 
     let mut rng = Rng::new(0x94d0_49bb_1331_11eb);
     let batch_small = build_batch(&mut rng, &hits, &misses, BATCH_SMALL);
     let batch_large = build_batch(&mut rng, &hits, &misses, BATCH_LARGE);
 
+    // Urban batch: only dense-cell hits.
+    let mut batch_dense = Vec::with_capacity(BATCH_LARGE);
+    for _ in 0..BATCH_LARGE {
+        batch_dense.push(dense[rng.below(dense.len())]);
+    }
+
+    // Sparse/mixed batch: 40% border-only lookups, 60% hits.
+    let mut batch_border = Vec::with_capacity(BATCH_LARGE);
+    for index in 0..BATCH_LARGE {
+        if index % 5 < 2 {
+            batch_border.push(border[rng.below(border.len())]);
+        } else {
+            batch_border.push(hits[rng.below(hits.len())]);
+        }
+    }
+
     eprintln!(
-        "fixtures: {} hits, {} border-only, {} misses, batches {}/{}",
+        "fixtures: {} hits, {} dense, {} border-only, {} misses, batches {}/{}/dense/border",
         hits.len(),
+        dense.len(),
         border.len(),
         misses.len(),
         batch_small.len(),
@@ -293,8 +363,11 @@ fn build_fixtures(geocoder: &Geocoder, cache: &CacheFile) -> Fixtures {
         hits,
         border,
         misses,
+        dense,
         batch_small,
         batch_large,
+        batch_dense,
+        batch_border,
     }
 }
 
@@ -337,6 +410,7 @@ fn bench_core(c: &mut Criterion, geocoder: &Geocoder, pool: &ThreadPool, fixture
     group.measurement_time(Duration::from_secs(5));
     group.throughput(Throughput::Elements(1));
     bench_find_one(&mut group, "hit", &fixtures.hits, geocoder);
+    bench_find_one(&mut group, "hit_dense", &fixtures.dense, geocoder);
     bench_find_one(&mut group, "border", &fixtures.border, geocoder);
     bench_find_one(&mut group, "miss", &fixtures.misses, geocoder);
     group.finish();
@@ -369,7 +443,12 @@ fn bench_core(c: &mut Criterion, geocoder: &Geocoder, pool: &ThreadPool, fixture
     for (name, queries) in [
         ("100", &fixtures.batch_small),
         ("10000", &fixtures.batch_large),
+        ("dense_10000", &fixtures.batch_dense),
+        ("border_10000", &fixtures.batch_border),
     ] {
+        if queries.is_empty() {
+            continue;
+        }
         group.throughput(Throughput::Elements(queries.len() as u64));
         group.bench_function(name, |bencher| {
             bencher.iter(|| {
@@ -471,7 +550,12 @@ fn bench_http(
     for (name, queries) in [
         ("100", &fixtures.batch_small),
         ("10000", &fixtures.batch_large),
+        ("dense_10000", &fixtures.batch_dense),
+        ("border_10000", &fixtures.batch_border),
     ] {
+        if queries.is_empty() {
+            continue;
+        }
         let coordinates: Vec<[f64; 2]> = queries.iter().map(|q| [q.lat, q.lon]).collect();
         let body = Bytes::from(serde_json::to_vec(&coordinates).expect("serialize batch body"));
         group.throughput(Throughput::Elements(queries.len() as u64));

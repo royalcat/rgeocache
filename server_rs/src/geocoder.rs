@@ -285,6 +285,84 @@ const BUILDING_PRIORITY_RADIUS_DEGREES: f64 = 100.0 / 111_320.0;
 /// tier. The generator gives buildings weight 10 and every other kind less.
 const BUILDING_MIN_WEIGHT: u8 = 10;
 
+/// Largest weight the generator emits (buildings). [`tree_find_in_radius`]
+/// uses it to bound the search radius of a tier-1 best: a candidate can only
+/// beat a score of `s` when `dist² < s · MAX_POINT_WEIGHT²`.
+///
+/// The generator contract is weights 10 (buildings), 5 (roads) and 3/2
+/// (areas). A foreign cache with a heavier non-building point could be pruned
+/// incorrectly; keep this in sync with the generator if the weight set grows.
+const MAX_POINT_WEIGHT: f64 = BUILDING_MIN_WEIGHT as f64;
+
+/// Whether `dist2` is within `allowed2`, with a few ulps of slack.
+///
+/// The bound is a mathematical lower bound (a rectangle distance or a score
+/// threshold), but rectangle corners, score scaling and the candidate's own
+/// `sq_dist` round independently. Including a tiny relative slack guarantees a
+/// candidate exactly on the bound is never dropped by rounding, which would
+/// change a coordinate tie-break.
+#[inline(always)]
+fn within_allowed(dist2: f64, allowed2: f64) -> bool {
+    dist2 <= allowed2 + allowed2.abs() * 8.0 * f64::EPSILON
+}
+
+/// Squared distance from (`px`, `py`) to the closest point of a closed
+/// axis-aligned rectangle. Zero when the point is inside.
+#[inline(always)]
+fn rect_dist2(px: f64, py: f64, min_x: f64, max_x: f64, min_y: f64, max_y: f64) -> f64 {
+    let dx = if px < min_x {
+        min_x - px
+    } else if px > max_x {
+        px - max_x
+    } else {
+        0.0
+    };
+    let dy = if py < min_y {
+        min_y - py
+    } else if py > max_y {
+        py - max_y
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy
+}
+
+/// One pending KD-tree range during a pruned find traversal.
+///
+/// The rectangle is the conservative region covered by the range: it starts
+/// as the query's search box and every descent clips it with the node's split
+/// half-space. `rect_dist2` to it is a lower bound on the distance to any
+/// point in the range, so a range whose lower bound is beyond the current
+/// allowed radius can be skipped without reading a single point payload.
+#[derive(Clone, Copy)]
+struct FindFrame {
+    left: usize,
+    right: usize,
+    axis: u8,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+/// Squared radius a candidate must fall within to possibly improve a best
+/// rank. `priority2` is [`BUILDING_PRIORITY_RADIUS_DEGREES`] squared.
+///
+/// A tier-0 (building) best can only be improved by another tier-0 candidate,
+/// and every tier-0 candidate is inside the priority box, so the box is the
+/// exact bound. A tier-1 best needs `dist² / weight² < score`, i.e.
+/// `dist² < 100 · score` for the generator's maximum weight of 10; the full
+/// priority box stays included because an unseen tier-0 building beats any
+/// tier-1 candidate on tier.
+#[inline]
+fn allowed_radius2(best_rank: (u8, f64, f64, f64), radius2: f64, priority2: f64) -> f64 {
+    if best_rank.0 == 0 {
+        radius2.min(priority2)
+    } else {
+        radius2.min(priority2.max(best_rank.1 * MAX_POINT_WEIGHT * MAX_POINT_WEIGHT))
+    }
+}
+
 /// Rank one find candidate as `(tier, score, x, y)`. The primary key is the
 /// tier: a building (weight >= [`BUILDING_MIN_WEIGHT`]) within
 /// [`BUILDING_PRIORITY_RADIUS_DEGREES`] is tier 0 and wins over every tier-1
@@ -310,19 +388,164 @@ fn point_rank(lon: f64, lat: f64, x: f64, y: f64, weight: u8) -> (u8, f64, f64, 
 
 /// Nearest point within `radius` degrees of (lon, lat) under the
 /// [`point_rank`] order.
+///
+/// Unlike [`for_each_in_radius`], this does not visit every point in the
+/// radius. It carries a lower-bound rectangle for each pending KD-tree range
+/// and shrinks the allowed squared radius as the best rank improves:
+///
+/// * a tier-0 (building) best can only be improved by another tier-0 point,
+///   so only the priority box or a smaller radius is explored;
+/// * a tier-1 best can only be improved by a point with a better score, which
+///   bounds its distance by `100 · score` (the generator's max weight is 10);
+/// * the whole priority box stays in the bound while the best is tier 1, so an
+///   unseen building is never pruned.
+///
+/// Point payloads are read only for candidates inside the allowed radius, so a
+/// dense city spends a handful of reads instead of walking every road shape
+/// point in the search radius. Pruning is strictly conservative (`>` on the
+/// lower bound), so ties keep their traversal-independent `point_rank` order.
 fn tree_find_in_radius(cache: &CacheFile, lon: f64, lat: f64, radius: f64) -> Option<V2PointData> {
+    if cache.num_points == 0 {
+        return None;
+    }
+
+    let radius = radius.max(0.0);
+    let radius2 = radius * radius;
+    let priority2 = BUILDING_PRIORITY_RADIUS_DEGREES * BUILDING_PRIORITY_RADIUS_DEGREES;
+
     let mut best_point: Option<V2PointData> = None;
     let mut best_rank = (u8::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut allowed2 = radius2;
 
-    for_each_in_radius(cache, lon, lat, radius, |x, y, data| {
-        let rank = point_rank(lon, lat, x, y, data.weight);
-        if best_point.is_none() || rank < best_rank {
-            best_rank = rank;
-            best_point = Some(data);
-        }
+    let mut stack: SmallVec<FindFrame, 64> = SmallVec::new();
+    stack.push(FindFrame {
+        left: 0,
+        right: cache.num_points - 1,
+        axis: 0,
+        min_x: lon - radius,
+        max_x: lon + radius,
+        min_y: lat - radius,
+        max_y: lat + radius,
     });
 
+    while let Some(frame) = stack.pop() {
+        if frame.left > frame.right {
+            continue;
+        }
+        if frame.min_x > frame.max_x || frame.min_y > frame.max_y {
+            continue;
+        }
+        if !within_allowed(
+            rect_dist2(lon, lat, frame.min_x, frame.max_x, frame.min_y, frame.max_y),
+            allowed2,
+        ) {
+            continue;
+        }
+
+        let left = frame.left;
+        let right = frame.right;
+
+        // Leaf node: scan the borrowed coordinate/index slices directly.
+        if right - left <= cache.node_size {
+            let (idxs, coords) = cache.read_leaf(left, right);
+            for i in 0..idxs.len() {
+                let x = coords[i * 2].get();
+                let y = coords[i * 2 + 1].get();
+                let dist2 = sq_dist(x, y, lon, lat);
+                if !within_allowed(dist2, allowed2) {
+                    continue;
+                }
+                let data = cache.read_point_data(idxs[i].get() as usize);
+                let rank = point_rank(lon, lat, x, y, data.weight);
+                if rank < best_rank {
+                    best_rank = rank;
+                    best_point = Some(data);
+                    allowed2 = allowed_radius2(best_rank, radius2, priority2);
+                }
+            }
+            continue;
+        }
+
+        // Internal node: its own point sits between the two children.
+        let m = left + (right - left) / 2;
+        let (split_x, split_y) = cache.read_coord(m);
+        let (split_x, split_y) = (split_x.get(), split_y.get());
+        if within_allowed(sq_dist(split_x, split_y, lon, lat), allowed2) {
+            let data = cache.read_point_data(cache.read_idx(m).get() as usize);
+            let rank = point_rank(lon, lat, split_x, split_y, data.weight);
+            if rank < best_rank {
+                best_rank = rank;
+                best_point = Some(data);
+                allowed2 = allowed_radius2(best_rank, radius2, priority2);
+            }
+        }
+
+        let next_axis = (frame.axis + 1) % 2;
+        let mut left_frame = frame;
+        if m > left {
+            left_frame.right = m - 1;
+        } else {
+            // Empty child range (only possible with a pathological node size).
+            left_frame.left = 1;
+            left_frame.right = 0;
+        }
+        left_frame.axis = next_axis;
+        let mut right_frame = frame;
+        if m < right {
+            right_frame.left = m + 1;
+        } else {
+            right_frame.left = 1;
+            right_frame.right = 0;
+        }
+        right_frame.axis = next_axis;
+        if frame.axis == 0 {
+            left_frame.max_x = left_frame.max_x.min(split_x);
+            right_frame.min_x = right_frame.min_x.max(split_x);
+        } else {
+            left_frame.max_y = left_frame.max_y.min(split_y);
+            right_frame.min_y = right_frame.min_y.max(split_y);
+        }
+
+        // Visit the child on the query's side of the split first: it is the
+        // one most likely to hold a good candidate and shrink the bound early.
+        let left_is_near = if frame.axis == 0 {
+            lon <= split_x
+        } else {
+            lat <= split_y
+        };
+        let (near, far) = if left_is_near {
+            (left_frame, right_frame)
+        } else {
+            (right_frame, left_frame)
+        };
+
+        // Push far first so the near child is popped (and searched) first.
+        push_frame_if_relevant(&mut stack, far, lon, lat, allowed2);
+        push_frame_if_relevant(&mut stack, near, lon, lat, allowed2);
+    }
+
     best_point
+}
+
+/// Push a child range unless it is empty or already outside the allowed radius.
+#[inline]
+fn push_frame_if_relevant(
+    stack: &mut SmallVec<FindFrame, 64>,
+    frame: FindFrame,
+    lon: f64,
+    lat: f64,
+    allowed2: f64,
+) {
+    if frame.left > frame.right || frame.min_x > frame.max_x || frame.min_y > frame.max_y {
+        return;
+    }
+    if !within_allowed(
+        rect_dist2(lon, lat, frame.min_x, frame.max_x, frame.min_y, frame.max_y),
+        allowed2,
+    ) {
+        return;
+    }
+    stack.push(frame);
 }
 
 /// Keeps the nearest `limit` hits seen during a radius traversal with bounded
@@ -674,5 +897,193 @@ mod tests {
                 "query ({lat}, {lon})"
             );
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Pruned-traversal differential tests
+    // -----------------------------------------------------------------
+
+    /// The pre-optimization full-radius traversal, kept as the oracle.
+    fn tree_find_in_radius_reference(
+        cache: &CacheFile,
+        lon: f64,
+        lat: f64,
+        radius: f64,
+    ) -> Option<V2PointData> {
+        let mut best_point: Option<V2PointData> = None;
+        let mut best_rank = (u8::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+
+        for_each_in_radius(cache, lon, lat, radius, |x, y, data| {
+            let rank = point_rank(lon, lat, x, y, data.weight);
+            if best_point.is_none() || rank < best_rank {
+                best_rank = rank;
+                best_point = Some(data);
+            }
+        });
+
+        best_point
+    }
+
+    /// Brute force over every point, independent of the KD traversal.
+    fn tree_find_in_radius_brute(
+        points: &[(f64, f64, Vec<u8>)],
+        lon: f64,
+        lat: f64,
+        radius: f64,
+    ) -> Option<u32> {
+        let r2 = radius * radius;
+        let mut best: Option<((u8, f64, f64, f64), u32)> = None;
+        for (x, y, payload) in points {
+            if sq_dist(*x, *y, lon, lat) > r2 {
+                continue;
+            }
+            let weight = payload[20];
+            let rank = point_rank(lon, lat, *x, *y, weight);
+            let name_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+            if best.is_none() || rank < best.unwrap().0 {
+                best = Some((rank, name_id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// `kdbush` layout, matching the Go writer: median split on alternating
+    /// axes, leaves of at most 65 points.
+    fn kd_sort(entries: &mut [(f64, f64, Vec<u8>)], left: usize, right: usize, axis: u8) {
+        if right <= left || right - left <= 64 {
+            return;
+        }
+        let m = left + (right - left) / 2;
+        let offset = m - left;
+        entries[left..=right].select_nth_unstable_by(offset, |a, b| {
+            let (av, bv) = if axis == 0 { (a.0, b.0) } else { (a.1, b.1) };
+            av.partial_cmp(&bv).expect("finite test coordinates")
+        });
+        kd_sort(entries, left, m - 1, (axis + 1) % 2);
+        kd_sort(entries, m + 1, right, (axis + 1) % 2);
+    }
+
+    fn kd_cache(
+        mut points: Vec<(f64, f64, Vec<u8>)>,
+        radius: f64,
+    ) -> (Geocoder, Vec<(f64, f64, Vec<u8>)>) {
+        let last = points.len().saturating_sub(1);
+        kd_sort(&mut points, 0, last, 0);
+        let geocoder = Geocoder::load(open_cache(&build_cache(&points, &[""], &[])), radius)
+            .expect("load kd cache");
+        (geocoder, points)
+    }
+
+    fn ranked_name(cache: &CacheFile, lon: f64, lat: f64, radius: f64) -> Option<u32> {
+        let reference = tree_find_in_radius_reference(cache, lon, lat, radius);
+        let optimized = tree_find_in_radius(cache, lon, lat, radius);
+        let name = |data: Option<V2PointData>| data.map(|d| d.name_id.get());
+        // The test payloads carry a unique name id per point, so equality of
+        // the selected id is equality of the selected point.
+        assert_eq!(
+            name(optimized),
+            name(reference),
+            "pruned traversal differs from reference at ({lon}, {lat}) radius {radius}"
+        );
+        name(optimized)
+    }
+
+    /// Deterministic xorshift so the differential test needs no `rand`.
+    struct TestRng(u64);
+    impl TestRng {
+        fn next_f64(&mut self) -> f64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    #[test]
+    fn pruned_traversal_matches_reference_and_brute_force() {
+        let mut rng = TestRng(0x9e37_79b9_7f4a_7c15);
+        let mut points = Vec::new();
+        // Dense cluster plus sparse outskirts, weights from the generator's set.
+        let weights = [10u8, 10, 10, 5, 5, 3, 2];
+        for next_id in (1u32..).take(400) {
+            let (x, y) = if points.len() % 3 == 0 {
+                ((rng.next_f64() - 0.5) * 0.10, (rng.next_f64() - 0.5) * 0.10)
+            } else {
+                ((rng.next_f64() - 0.5) * 0.02, (rng.next_f64() - 0.5) * 0.02)
+            };
+            let weight = weights[(rng.next_f64() * weights.len() as f64) as usize];
+            points.push((x, y, point_payload(next_id, 0, 0, 0, 0, weight, 1)));
+        }
+
+        let (geocoder, sorted) = kd_cache(points, 0.01);
+        let cache = &geocoder.cache;
+
+        // Grid queries plus all point coordinates (vertices of the KD tree are
+        // where a split-bound bug shows up first).
+        let mut queries = Vec::new();
+        for ix in -12..=12 {
+            for iy in -12..=12 {
+                queries.push((ix as f64 * 0.01, iy as f64 * 0.01));
+            }
+        }
+        for (x, y, _) in sorted.iter().take(200) {
+            queries.push((*x, *y));
+        }
+
+        for (lon, lat) in queries {
+            for radius in [0.001, 0.01, 0.02] {
+                let name = ranked_name(cache, lon, lat, radius);
+                let brute = tree_find_in_radius_brute(&sorted, lon, lat, radius);
+                assert_eq!(
+                    name, brute,
+                    "brute force differs at ({lon}, {lat}) radius {radius}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pruned_traversal_keeps_tier_zero_candidates_of_any_weight() {
+        // A heavier building farther away can beat a nearer one on score, and
+        // both are tier 0; the priority-box bound must keep the farther point.
+        let mut points = vec![
+            (0.0005, 0.0, point_payload(1, 0, 0, 0, 0, 10, 1)),
+            (0.0008, 0.0, point_payload(2, 0, 0, 0, 0, 20, 1)),
+            (0.0004, 0.0, point_payload(3, 0, 0, 0, 0, 5, 2)),
+        ];
+        // Name ids are only used for identification; sort keeps a valid tree.
+        let last = points.len() - 1;
+        kd_sort(&mut points, 0, last, 0);
+        let cache = open_cache(&build_cache(&points, &[""], &[]));
+        // The weight-20 building wins: 0.0008²/400 < 0.0005²/100.
+        assert_eq!(
+            ranked_name(&cache, 0.0, 0.0, 0.01),
+            Some(2),
+            "farther heavier tier-0 point must not be pruned"
+        );
+    }
+
+    #[test]
+    fn pruned_traversal_handles_priority_and_search_radius_boundaries() {
+        let priority = BUILDING_PRIORITY_RADIUS_DEGREES;
+        let mut points = vec![
+            // Exactly on the priority boundary: still tier 0.
+            (priority, 0.0, point_payload(1, 0, 0, 0, 0, 10, 1)),
+            // Just outside the priority radius: tier 1.
+            (priority * 1.01, 0.0, point_payload(2, 0, 0, 0, 0, 10, 1)),
+            // A much closer road loses to the tier-0 boundary building.
+            (priority / 10.0, 0.0, point_payload(3, 0, 0, 0, 0, 5, 2)),
+        ];
+        let last = points.len() - 1;
+        kd_sort(&mut points, 0, last, 0);
+        let cache = open_cache(&build_cache(&points, &[""], &[]));
+        assert_eq!(ranked_name(&cache, 0.0, 0.0, 0.01), Some(1));
+
+        // With a search radius below the priority radius, the boundary
+        // building is outside the search and the road wins.
+        let cache_small = open_cache(&build_cache(&points, &[""], &[]));
+        assert_eq!(ranked_name(&cache_small, 0.0, 0.0, priority / 2.0), Some(3));
     }
 }
