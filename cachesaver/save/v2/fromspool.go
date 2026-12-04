@@ -16,6 +16,7 @@ import (
 	cachemodel "github.com/royalcat/rgeocache/cachesaver/model"
 	savev1proto "github.com/royalcat/rgeocache/cachesaver/save/v1/proto"
 	savev2proto "github.com/royalcat/rgeocache/cachesaver/save/v2/proto"
+	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/royalcat/rgeocache/internal/spool"
 	"github.com/royalcat/rgeocache/internal/strtab"
 	"github.com/royalcat/rgeocache/kdbush"
@@ -36,9 +37,10 @@ func WriteSpool(
 	zones []cachemodel.Zone,
 	meta cachemodel.Metadata,
 	workDir string,
+	prog *progress.Stage,
 ) error {
 	bw := bufio.NewWriterSize(w, 1<<20)
-	if err := writeSpoolBody(bw, sp, table, zones, meta, workDir); err != nil {
+	if err := writeSpoolBody(bw, sp, table, zones, meta, workDir, prog); err != nil {
 		return err
 	}
 	return bw.Flush()
@@ -51,6 +53,7 @@ func writeSpoolBody(
 	zones []cachemodel.Zone,
 	meta cachemodel.Metadata,
 	workDir string,
+	prog *progress.Stage,
 ) error {
 	n := sp.NumPoints()
 	if n > math.MaxUint32 {
@@ -62,7 +65,9 @@ func writeSpoolBody(
 	// 1. Canonicalize road node occurrences by OSM node key. The occurrence
 	// with the lowest ClaimSeq wins; ClaimSeq is assigned from the way input
 	// order, so the result is deterministic across runs.
-	canonical, nodeCount, err := canonicalizePoints(sp, workDir)
+	canonicalize := prog.Group("canonicalize road nodes")
+	canonical, nodeCount, err := canonicalizePoints(sp, workDir, canonicalize)
+	canonicalize.Done()
 	if err != nil {
 		return err
 	}
@@ -73,7 +78,9 @@ func writeSpoolBody(
 	canon := newRankSet(n)
 	coords := make([]graphPoint, 0, nodeCount)
 	plainPoints := 0 // points with no OSM node key; all are kept
+	assign := prog.Counter("assign graph node ids", int64(n), progress.Count)
 	if err := sp.IteratePoints(func(occ int, p spool.Point) error {
+		assign.Add(1)
 		if p.NodeKey == 0 {
 			plainPoints++
 			return nil
@@ -86,6 +93,7 @@ func writeSpoolBody(
 	}); err != nil {
 		return err
 	}
+	assign.Done()
 	canon.Finish()
 	if len(coords) != nodeCount || canon.Count() != nodeCount {
 		return fmt.Errorf("savev2: collected %d road node coordinates, expected %d", len(coords), nodeCount)
@@ -99,7 +107,9 @@ func writeSpoolBody(
 		keepNode    []uint64
 	)
 	if sp.NumEdges() > 0 {
-		simpleEdges, keepNode, err = simplifySpoolEdges(sp, canonical, canon, coords, nodeCount, workDir)
+		simplify := prog.Group("simplify road graph")
+		simpleEdges, keepNode, err = simplifySpoolEdges(sp, canonical, canon, coords, nodeCount, workDir, simplify)
+		simplify.Done()
 		if err != nil {
 			return err
 		}
@@ -133,7 +143,10 @@ func writeSpoolBody(
 	sortCoords := make([]float64, 0, 2*count)
 	nodeFiltered := make([]uint32, nodeCount) // later reused as node -> KDBH position
 	filtered := 0
+	index := prog.Group("build point index")
+	filter := index.Counter("filter points", int64(n), progress.Count)
 	if err := sp.IteratePoints(func(occ int, p spool.Point) error {
+		filter.Add(1)
 		if !pointKept(p, occ, canon, keepNode) {
 			return nil
 		}
@@ -147,11 +160,16 @@ func writeSpoolBody(
 	}); err != nil {
 		return err
 	}
+	filter.Done()
 	if filtered != count {
 		return fmt.Errorf("savev2: kept %d points, expected %d", filtered, count)
 	}
 	slog.Info("Built point filter", "points", count)
+	sortStage := index.Counter("sort point index", 0, progress.Count)
 	kdbush.Sort32(sortIdxs, sortCoords, defaultNodeSize)
+	sortStage.Set(int64(count))
+	sortStage.Done()
+	index.Done()
 
 	// 5. Header, metadata, string table and zones.
 	offsetIndex, stringDataSize, err := table.Index()
@@ -212,6 +230,7 @@ func writeSpoolBody(
 		return err
 	}
 	written := 0
+	pointsStage := prog.Counter("write point records", int64(count), progress.Count)
 	var rec [v2PointDataSize]byte
 	if err := sp.IteratePoints(func(occ int, p spool.Point) error {
 		if !pointKept(p, occ, canon, keepNode) {
@@ -221,11 +240,13 @@ func writeSpoolBody(
 		if _, err := w.Write(rec[:]); err != nil {
 			return err
 		}
+		pointsStage.Add(1)
 		written++
 		return nil
 	}); err != nil {
 		return err
 	}
+	pointsStage.Done()
 	if written != count {
 		return fmt.Errorf("savev2: wrote %d point records, expected %d", written, count)
 	}
@@ -248,9 +269,11 @@ func writeSpoolBody(
 	debug.FreeOSMemory()
 
 	if simpleEdges != nil && simpleEdges.NumEdges() > 0 {
-		if err := writeSpoolGraph(w, simpleEdges, sortCoords, nodePos); err != nil {
+		graph := prog.Group("write road graph")
+		if err := writeSpoolGraph(w, simpleEdges, sortCoords, nodePos, graph); err != nil {
 			return err
 		}
+		graph.Done()
 		slog.Info("Wrote road graph", "edges", simpleEdges.NumEdges())
 	}
 
@@ -259,7 +282,7 @@ func writeSpoolBody(
 
 // canonicalizePoints returns, for every road point occurrence, the index of the
 // first occurrence of the same OSM node.
-func canonicalizePoints(sp *spool.Reader, workDir string) ([]uint32, int, error) {
+func canonicalizePoints(sp *spool.Reader, workDir string, prog *progress.Stage) ([]uint32, int, error) {
 	n := sp.NumPoints()
 	canonical := make([]uint32, n)
 
@@ -269,10 +292,14 @@ func canonicalizePoints(sp *spool.Reader, workDir string) ([]uint32, int, error)
 	}
 	defer func() { _ = sorter.Close() }()
 
+	scan := prog.Counter("scan points", int64(n), progress.Count)
+	roadPoints := 0
 	if err := sp.IteratePoints(func(occ int, p spool.Point) error {
+		scan.Add(1)
 		if p.NodeKey == 0 {
 			return nil
 		}
+		roadPoints++
 		canonical[occ] = uint32(occ)
 		// Prefer a way that carries a street or name over one that does not.
 		// The high bit sorts empty occurrences after named ones; the low bits
@@ -285,6 +312,7 @@ func canonicalizePoints(sp *spool.Reader, workDir string) ([]uint32, int, error)
 	}); err != nil {
 		return nil, 0, err
 	}
+	scan.Done()
 
 	var (
 		haveKey bool
@@ -292,7 +320,9 @@ func canonicalizePoints(sp *spool.Reader, workDir string) ([]uint32, int, error)
 		first   uint32
 		groups  int
 	)
+	merge := prog.Counter("merge road nodes", int64(roadPoints), progress.Count)
 	if err := sorter.Iterate(func(p spool.Pair) error {
+		merge.Add(1)
 		if !haveKey || p.Key != curKey {
 			haveKey = true
 			curKey = p.Key
@@ -304,6 +334,7 @@ func canonicalizePoints(sp *spool.Reader, workDir string) ([]uint32, int, error)
 	}); err != nil {
 		return nil, 0, err
 	}
+	merge.Done()
 
 	return canonical, groups, nil
 }
@@ -317,13 +348,16 @@ func simplifySpoolEdges(
 	coords []graphPoint,
 	nodeCount int,
 	workDir string,
+	prog *progress.Stage,
 ) (*spool.Reader, []uint64, error) {
 	denseDir := filepath.Join(workDir, "edges-dense")
 	dw, err := spool.Create(denseDir)
 	if err != nil {
 		return nil, nil, err
 	}
+	remap := prog.Counter("remap edges", int64(sp.NumEdges()), progress.Count)
 	if err := sp.IterateEdges(func(i int, e spool.Edge) error {
+		remap.Add(1)
 		cf, ct := canonical[e.From], canonical[e.To]
 		if !canon.Has(cf) || !canon.Has(ct) {
 			return fmt.Errorf("savev2: edge %d references a non-canonical road point", i)
@@ -341,6 +375,7 @@ func simplifySpoolEdges(
 		_ = dw.Close()
 		return nil, nil, err
 	}
+	remap.Done()
 	if err := dw.Close(); err != nil {
 		return nil, nil, err
 	}
@@ -360,7 +395,12 @@ func simplifySpoolEdges(
 		_ = src.Close()
 		return nil, nil, err
 	}
-	keep, err := simplifyGraphCore(src, coords, nodeCount, func(e graphEdge) error {
+	chains := prog.Counter("simplify chains", int64(denseReader.NumEdges()), progress.Count)
+	written := prog.Counter("write simplified edges", 0, progress.Count)
+	keep, err := simplifyGraphCore(src, coords, nodeCount, func() {
+		chains.Add(1)
+	}, func(e graphEdge) error {
+		written.Add(1)
 		return sw.WriteEdge(spool.Edge{
 			From:     e.from,
 			To:       e.to,
@@ -370,6 +410,8 @@ func simplifySpoolEdges(
 			Oneway:   e.oneway,
 		})
 	})
+	chains.Done()
+	written.Done()
 	_ = src.Close()
 	if cerr := sw.Close(); err == nil {
 		err = cerr
@@ -409,7 +451,7 @@ func encodeSpoolPoint(dst []byte, p spool.Point) {
 
 // writeSpoolGraph appends the optional graph section. pointCoords are the point
 // coordinates in KDBH order; nodePos maps graph node ids to KDBH positions.
-func writeSpoolGraph(w io.Writer, edges *spool.Reader, pointCoords []float64, nodePos []uint32) error {
+func writeSpoolGraph(w io.Writer, edges *spool.Reader, pointCoords []float64, nodePos []uint32, prog *progress.Stage) error {
 	m := edges.NumEdges()
 	if m == 0 {
 		return nil
@@ -421,7 +463,9 @@ func writeSpoolGraph(w io.Writer, edges *spool.Reader, pointCoords []float64, no
 	}
 	eidxs := make([]uint32, 0, m)
 	maxHalfExtent := 0.0
+	scan := prog.Counter("scan edges", int64(m), progress.Count)
 	if err := edges.IterateEdges(func(i int, e spool.Edge) error {
+		scan.Add(1)
 		ax, ay := pointCoords[2*nodePos[e.From]], pointCoords[2*nodePos[e.From]+1]
 		bx, by := pointCoords[2*nodePos[e.To]], pointCoords[2*nodePos[e.To]+1]
 		ecoords = append(ecoords, (ax+bx)/2, (ay+by)/2)
@@ -433,7 +477,11 @@ func writeSpoolGraph(w io.Writer, edges *spool.Reader, pointCoords []float64, no
 	}); err != nil {
 		return err
 	}
+	scan.Done()
+	sortStage := prog.Counter("sort graph edges", 0, progress.Count)
 	kdbush.Sort32(eidxs, ecoords, defaultNodeSize)
+	sortStage.Set(int64(m))
+	sortStage.Done()
 
 	indexSize := graphEdgeIndexSize(uint64(m)) // full KDBH block: header + tree + offsets + records
 	treeSize := int64(32 + int64(m)*8 + int64(m)*16)
@@ -462,6 +510,7 @@ func writeSpoolGraph(w io.Writer, edges *spool.Reader, pointCoords []float64, no
 
 	var rec [graphEdgeRecordSize]byte
 	writtenEdges := 0
+	writeEdges := prog.Counter("write graph edges", int64(m), progress.Count)
 	if err := edges.IterateEdges(func(i int, e spool.Edge) error {
 		binary.LittleEndian.PutUint32(rec[0:4], nodePos[e.From])
 		binary.LittleEndian.PutUint32(rec[4:8], nodePos[e.To])
@@ -472,11 +521,13 @@ func writeSpoolGraph(w io.Writer, edges *spool.Reader, pointCoords []float64, no
 		if _, err := w.Write(rec[:]); err != nil {
 			return err
 		}
+		writeEdges.Add(1)
 		writtenEdges++
 		return nil
 	}); err != nil {
 		return err
 	}
+	writeEdges.Done()
 	if writtenEdges != m {
 		return fmt.Errorf("savev2: wrote %d graph edges, expected %d", writtenEdges, m)
 	}

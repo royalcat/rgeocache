@@ -7,6 +7,7 @@ import (
 
 	"github.com/royalcat/rgeocache/cachesaver"
 	cachemodel "github.com/royalcat/rgeocache/cachesaver/model"
+	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/royalcat/rgeocache/internal/spool"
 	"github.com/royalcat/rgeocache/internal/strtab"
 )
@@ -108,7 +109,7 @@ func (f *GeoGen) collectWorker(items <-chan parseItem, sp *spool.Writer, table *
 //
 // Node points carry no edges and no OSM node key, so placing them after every
 // way and relation point leaves all edge occurrence ids unchanged.
-func appendNodePoints(spoolDir string, mainTable *strtab.Table, nodeSp *spool.Reader, nodeTable *strtab.Table) error {
+func appendNodePoints(spoolDir string, mainTable *strtab.Table, nodeSp *spool.Reader, nodeTable *strtab.Table, prog *progress.Stage) error {
 	if nodeSp.NumPoints() == 0 {
 		return nil
 	}
@@ -130,6 +131,7 @@ func appendNodePoints(spoolDir string, mainTable *strtab.Table, nodeSp *spool.Re
 	}
 
 	_, err = spool.AppendPoints(spoolDir, nodeSp, func(p *spool.Point) {
+		prog.Add(1)
 		p.NameID = remap[p.NameID]
 		p.StreetID = remap[p.StreetID]
 		p.HouseNumberID = remap[p.HouseNumberID]
@@ -146,6 +148,7 @@ func writeV2Output(
 	meta cachemodel.Metadata,
 	w io.Writer,
 	workDir string,
+	prog *progress.Stage,
 ) error {
-	return cachesaver.SaveV2FromSpool(sp, table, zones, meta, w, workDir)
+	return cachesaver.SaveV2FromSpool(sp, table, zones, meta, w, workDir, prog)
 }

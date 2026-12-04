@@ -14,6 +14,7 @@ import (
 	savev1 "github.com/royalcat/rgeocache/cachesaver/save/v1"
 	savev1proto "github.com/royalcat/rgeocache/cachesaver/save/v1/proto"
 	savev2 "github.com/royalcat/rgeocache/cachesaver/save/v2"
+	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/royalcat/rgeocache/kdbush"
 	"golang.org/x/exp/mmap"
 	"google.golang.org/protobuf/proto"
@@ -52,6 +53,8 @@ type ConvertOptions struct {
 	// and cell of this size survives. Zero disables thinning. Negative values
 	// are rejected.
 	RoadSpacingMeters float64
+	// Progress receives conversion progress. Nil disables progress output.
+	Progress *progress.Stage
 }
 
 // DefaultConvertOptions returns the conversion options used by the CLI: major
@@ -152,7 +155,7 @@ func ConvertV2ToV1WithOptions(v2Path string, w io.Writer, opts ConvertOptions) e
 	}
 
 	numPoints := res.DiskBush.NumPoints()
-	filter, err := newV1PointFilter(v2Path, ra, numPoints, opts, log)
+	filter, err := newV1PointFilter(v2Path, ra, numPoints, opts, log, opts.Progress)
 	if err != nil {
 		return err
 	}
@@ -171,7 +174,9 @@ func ConvertV2ToV1WithOptions(v2Path string, w io.Writer, opts ConvertOptions) e
 		return nil
 	}
 	var cbErr error
+	scan := opts.Progress.Counter("scan points", int64(numPoints), progress.Count)
 	iterErr := res.DiskBush.ForEachPos(func(pos int, p kdbush.Point[savev2.V2PointData]) bool {
+		scan.Add(1)
 		if !filter.keep(pos, p) {
 			return true
 		}
@@ -190,6 +195,7 @@ func ConvertV2ToV1WithOptions(v2Path string, w io.Writer, opts ConvertOptions) e
 		}
 		return true
 	})
+	scan.Done()
 	if iterErr != nil {
 		return iterErr
 	}
@@ -229,7 +235,9 @@ func ConvertV2ToV1WithOptions(v2Path string, w io.Writer, opts ConvertOptions) e
 	// Pass 2: marshal and write the blobs in the same order.
 	chunk = chunk[:0]
 	written := 0
+	writePoints := opts.Progress.Counter("write points", int64(numPoints), progress.Count)
 	iterErr = res.DiskBush.ForEachPos(func(pos int, p kdbush.Point[savev2.V2PointData]) bool {
+		writePoints.Add(1)
 		if !v1BitSet(keep, pos) {
 			return true
 		}
@@ -254,6 +262,7 @@ func ConvertV2ToV1WithOptions(v2Path string, w io.Writer, opts ConvertOptions) e
 		}
 		return true
 	})
+	writePoints.Done()
 	if iterErr != nil {
 		return iterErr
 	}
@@ -332,6 +341,7 @@ func newV1PointFilter(
 	numPoints int,
 	opts ConvertOptions,
 	log *slog.Logger,
+	prog *progress.Stage,
 ) (*v1PointFilter, error) {
 	f := &v1PointFilter{roads: opts.Roads, spacing: opts.RoadSpacingMeters}
 	if f.spacing > 0 {
@@ -341,7 +351,7 @@ func newV1PointFilter(
 		return f, nil
 	}
 
-	major, ok, err := loadMajorRoadPositions(ra, int64(ra.Len()), numPoints)
+	major, ok, err := loadMajorRoadPositions(ra, int64(ra.Len()), numPoints, prog)
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +429,7 @@ func v1RoadCellKey(p kdbush.Point[savev2.V2PointData], spacingMeters float64) v1
 // loadMajorRoadPositions marks every point that is an endpoint of a graph edge
 // of class motorway..tertiary. The second return value is false when the cache
 // has no graph section.
-func loadMajorRoadPositions(ra *mmap.ReaderAt, size int64, numPoints int) ([]uint64, bool, error) {
+func loadMajorRoadPositions(ra *mmap.ReaderAt, size int64, numPoints int, prog *progress.Stage) ([]uint64, bool, error) {
 	graph, err := savev2.FindGraphSection(ra, size)
 	if errors.Is(err, savev2.ErrNoGraphSection) {
 		return nil, false, nil
@@ -428,9 +438,13 @@ func loadMajorRoadPositions(ra *mmap.ReaderAt, size int64, numPoints int) ([]uin
 		return nil, false, err
 	}
 
+	stage := prog.Counter("scan road graph", int64(graph.EdgeCount), progress.Count)
+	defer stage.Done()
+
 	major := make([]uint64, (numPoints+63)/64)
 	var cbErr error
 	err = graph.ForEachEdge(ra, func(e savev2.GraphEdgeRecord) bool {
+		stage.Add(1)
 		if e.Class < cachemodel.GraphClassMotorway || e.Class > cachemodel.GraphClassTertiary {
 			return true
 		}

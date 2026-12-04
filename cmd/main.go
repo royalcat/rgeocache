@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"log"
+	stdlog "log"
 	"log/slog"
 	"math"
 	"net/http"
@@ -26,9 +26,11 @@ import (
 	"github.com/royalcat/rgeocache/geocoder"
 	"github.com/royalcat/rgeocache/geoparser"
 	"github.com/royalcat/rgeocache/internal/diskcheck"
+	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/royalcat/rgeocache/internal/stats"
 	"github.com/royalcat/rgeocache/internal/telemetry"
 	"github.com/royalcat/rgeocache/server"
+	"github.com/sirupsen/logrus"
 	"golang.org/x/exp/mmap"
 
 	_ "net/http/pprof"
@@ -239,7 +241,7 @@ func main() {
 	}
 
 	if err := app.Run(context.Background(), os.Args); err != nil {
-		log.Fatal(err)
+		stdlog.Fatal(err)
 	}
 
 }
@@ -296,6 +298,9 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 		threads = runtime.GOMAXPROCS(0)
 	}
 	log = log.With("threads", threads)
+	progressTracker := progress.New("generating cache", progress.Options{Logger: log})
+	defer progressTracker.Close()
+	routeLogsToProgress(progressTracker)
 
 	preferredLocalization := cmd.String("preferred-localization")
 	if preferredLocalization == "official" {
@@ -364,14 +369,19 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 	}
 
 	inputsReaders := make([]io.ReaderAt, 0, len(inputs))
+	openStage := progressTracker.Counter("open OSM data", 0, progress.Bytes)
+	defer openStage.Done()
+	var totalInputBytes int64
 	for _, input := range inputs {
 		file, err := mmap.Open(input)
 		if err != nil {
 			return err
 		}
 		defer file.Close()
-		inputsReaders = append(inputsReaders, file)
+		totalInputBytes += int64(file.Len())
+		inputsReaders = append(inputsReaders, &countingReaderAt{ReaderAt: file, add: openStage.Add})
 	}
+	openStage.SetTotal(totalInputBytes)
 
 	log.Info("Tuning GC for bounded batch generation")
 	err = tuneGC()
@@ -386,6 +396,7 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 		CoordCacheBytes:  coordCacheBytes(cmd.Int("osm-cache-mb")),
 		CoordCachePolicy: osmpbfdb.CoordCachePolicy(cmd.String("osm-cache-policy")),
 	})
+	openStage.Done()
 	if err != nil {
 		return err
 	}
@@ -400,6 +411,7 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 	config.PreferredLocalization = preferredLocalization
 	config.Version = uint32(version)
 	config.SpoolDir = spoolDir
+	config.Progress = progressTracker
 	dateCreated, err := parseDateCreated(cmd.String("date-created"), os.Getenv("SOURCE_DATE_EPOCH"))
 	if err != nil {
 		return err
@@ -435,11 +447,14 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 	if v1Path != "" {
 		debug.FreeOSMemory()
 		log.Info("Converting cache to v1 format", "path", v1Path)
+		convertStage := progressTracker.Group("convert to v1")
+		v1Opts.Progress = convertStage
 		v1File, err := os.OpenFile(v1Path, os.O_CREATE|os.O_TRUNC|os.O_RDWR, os.ModePerm)
 		if err != nil {
 			return err
 		}
 		err = cachesaver.ConvertV2ToV1WithOptions(v2Path, v1File, v1Opts)
+		convertStage.Done()
 		if closeErr := v1File.Close(); err == nil {
 			err = closeErr
 		}
@@ -454,6 +469,7 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 		}
 	}
 
+	progressTracker.Close()
 	log.Info("Complete")
 
 	if telemetryClient != nil {
@@ -510,7 +526,7 @@ func coordCacheBytes(mb int) int64 {
 func writeHeapProfile(name string) error {
 	f, err := os.Create(name + ".heap.pprof")
 	if err != nil {
-		log.Fatal(err)
+		stdlog.Fatal(err)
 	}
 	defer f.Close()
 	return pprof.WriteHeapProfile(f)
@@ -531,15 +547,48 @@ func convertV1(_ context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	log := slog.Default()
+	progressTracker := progress.New("converting v1 cache", progress.Options{Logger: log})
+	defer progressTracker.Close()
+	routeLogsToProgress(progressTracker)
+	opts.Progress = progressTracker.Group("convert to v1")
+
 	out, err := os.OpenFile(cmd.String("output"), os.O_CREATE|os.O_TRUNC|os.O_RDWR, os.ModePerm)
 	if err != nil {
 		return err
 	}
 	err = cachesaver.ConvertV2ToV1WithOptions(cmd.String("points"), out, opts)
+	opts.Progress.Done()
 	if closeErr := out.Close(); err == nil {
 		err = closeErr
 	}
+	progressTracker.Close()
 	return err
+}
+
+type countingReaderAt struct {
+	io.ReaderAt
+	add func(int64)
+}
+
+func (r *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.ReaderAt.ReadAt(p, off)
+	if n > 0 && r.add != nil {
+		r.add(int64(n))
+	}
+	return n, err
+}
+
+// routeLogsToProgress makes console log output clear the live progress frame
+// before writing a line. The default slog handler writes through the standard
+// log package; logrus is used when OTLP logging is enabled.
+func routeLogsToProgress(tracker *progress.Tracker) {
+	if !tracker.TTY() {
+		return
+	}
+	w := tracker.LogWriter()
+	stdlog.SetOutput(w)
+	logrus.SetOutput(w)
 }
 
 // v1ConvertOptions parses the v1 point-filter flags shared by generate and

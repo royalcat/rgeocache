@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 	"unique"
@@ -14,6 +15,7 @@ import (
 	cachemodel "github.com/royalcat/rgeocache/cachesaver/model"
 	savev1 "github.com/royalcat/rgeocache/cachesaver/save/v1"
 	savev2 "github.com/royalcat/rgeocache/cachesaver/save/v2"
+	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/royalcat/rgeocache/kdbush"
 )
 
@@ -240,6 +242,36 @@ func TestConvertV2ToV1RoadModes(t *testing.T) {
 		}
 		if !bytes.Equal(first.Bytes(), second.Bytes()) {
 			t.Fatal("two conversions of the same cache differ")
+		}
+	})
+
+	t.Run("progress", func(t *testing.T) {
+		var logs strings.Builder
+		tracker := progress.New("convert", progress.Options{
+			Mode:          progress.Plain,
+			Logger:        slog.New(slog.NewTextHandler(&logs, nil)),
+			PlainInterval: time.Hour,
+		})
+		defer tracker.Close()
+		stage := tracker.Group("convert to v1")
+
+		var out bytes.Buffer
+		opts := ConvertOptions{Roads: V1RoadsMajor, RoadSpacingMeters: 150, Progress: stage}
+		if err := ConvertV2ToV1WithOptions(path, &out, opts); err != nil {
+			t.Fatal(err)
+		}
+		stage.Done()
+		tracker.Close()
+
+		for _, want := range []string{
+			"convert to v1/scan points: started",
+			"convert to v1/write points: started",
+			"convert to v1/scan road graph: started",
+			"convert to v1: done in",
+		} {
+			if !strings.Contains(logs.String(), want) {
+				t.Errorf("progress output missing %q:\n%s", want, logs.String())
+			}
 		}
 	})
 }

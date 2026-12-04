@@ -1,16 +1,12 @@
 package geoparser
 
 import (
-	"context"
-	"fmt"
 	"iter"
-	"log/slog"
 	"sync"
-	"time"
 
-	"github.com/cheggaaa/pb/v3"
 	"github.com/paulmach/osm"
 	"github.com/royalcat/osmpbfdb"
+	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/sourcegraph/conc/pool"
 )
 
@@ -26,11 +22,14 @@ func (f *GeoGen) sequencerWindow() int {
 	return max(256, 64*f.config.Threads)
 }
 
-func (f *GeoGen) fillRelCache() error {
+func (f *GeoGen) fillRelCache(parse *progress.Stage) error {
+	stage := parse.Counter("relations cache", f.osmdb.CountRelations(), progress.Count)
+	defer stage.Done()
+
 	seq := newSequencer(f.sequencerWindow(), f.applyRelCache)
 	workers := pool.New().WithMaxGoroutines(f.config.Threads)
 
-	for rel, err := range iterWithProgress(f.osmdb.IterRelations(), int(f.osmdb.CountRelations()), "3/5 filling relations cache") {
+	for rel, err := range iterWithProgress(f.osmdb.IterRelations(), stage) {
 		if err != nil {
 			workers.Wait()
 			return err
@@ -68,7 +67,7 @@ func emitter(ch chan<- parseItem) func([]parseItem) {
 // below): their interleaving is not deterministic, so they must not share an
 // output order. The nodes are appended after everything else (see
 // ParseOSMData); they never take part in the road graph, so that is safe.
-func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem) error {
+func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem, parse *progress.Stage) error {
 	window := f.sequencerWindow()
 
 	nodeSeq := newSequencer(window, emitter(nodeItems))
@@ -84,18 +83,29 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem) error {
 		castIterToObject(f.osmdb.IterWays()),
 	)
 
+	nodesAndWays := parse.Group("nodes and ways")
+	nodes := nodesAndWays.Counter("nodes", f.osmdb.CountNodes(), progress.Count)
+	ways := nodesAndWays.Counter("ways", f.osmdb.CountWays(), progress.Count)
+	finishNodesAndWays := func() {
+		nodes.Done()
+		ways.Done()
+		nodesAndWays.Done()
+	}
+	defer finishNodesAndWays()
+
 	// The claim sequence number picks which way's attributes win at a shared
 	// node. It is assigned here, in the single-threaded loop, to the ways that
 	// survive the duplicate check, so it follows the way input order.
 	var claimSeq uint32
 	var parseErr error
-	for obj, err := range iterWithProgress(nodesWays, int(f.osmdb.CountNodes()+f.osmdb.CountWays()), "4/5 generating nodes and ways") {
+	for obj, err := range nodesWays {
 		if err != nil {
 			parseErr = err
 			break
 		}
 		switch o := obj.(type) {
 		case *osm.Node:
+			nodes.Add(1)
 			f.seenNodes.Add(1)
 			// Only address nodes produce output. Filtering here keeps the
 			// hundreds of millions of plain nodes out of the worker pool and
@@ -105,6 +115,7 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem) error {
 			}
 			nodeSeq.submit(workers, func() []parseItem { return f.parseObject(o, 0) })
 		case *osm.Way:
+			ways.Add(1)
 			f.seenWays.Add(1)
 			if !f.parsedWays.Add(int64(o.ID)) {
 				f.parsedWaysDupes.Add(1)
@@ -119,6 +130,7 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem) error {
 	// Barrier: relation parsing consults the set of parsed ways, which must be
 	// final (and every way batch emitted) before the first relation starts.
 	workers.Wait()
+	finishNodesAndWays()
 	if parseErr != nil {
 		return parseErr
 	}
@@ -146,7 +158,9 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem) error {
 		relSink(kept)
 	})
 	workers = pool.New().WithMaxGoroutines(f.config.Threads)
-	for rel, err := range iterWithProgress(f.osmdb.IterRelations(), int(f.osmdb.CountRelations()), "5/5 generating relations") {
+	relations := parse.Counter("relations", f.osmdb.CountRelations(), progress.Count)
+	defer relations.Done()
+	for rel, err := range iterWithProgress(f.osmdb.IterRelations(), relations) {
 		if err != nil {
 			parseErr = err
 			break
@@ -172,11 +186,11 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem) error {
 			"entries", s.Entries, "bytes", s.Bytes)
 	}
 
-	fmt.Printf("Seen nodes: %d (index %d)\n", f.seenNodes.Load(), f.osmdb.CountNodes())
-	fmt.Printf("Seen ways: %d (index %d)\n", f.seenWays.Load(), f.osmdb.CountWays())
-	fmt.Printf("Seen relations: %d (index %d)\n", f.seenRelations.Load(), f.osmdb.CountRelations())
-	fmt.Printf("Duplicate way parse: %d\n", f.parsedWaysDupes.Load())
-	fmt.Printf("Duplicate relation parse: %d\n", f.parsedRelationsDupes.Load())
+	f.log.Info("Seen nodes", "seen", f.seenNodes.Load(), "index", f.osmdb.CountNodes())
+	f.log.Info("Seen ways", "seen", f.seenWays.Load(), "index", f.osmdb.CountWays())
+	f.log.Info("Seen relations", "seen", f.seenRelations.Load(), "index", f.osmdb.CountRelations())
+	f.log.Info("Duplicate way parse", "duplicates", f.parsedWaysDupes.Load())
+	f.log.Info("Duplicate relation parse", "duplicates", f.parsedRelationsDupes.Load())
 
 	return nil
 }
@@ -213,26 +227,13 @@ func iterConcurrently[T any](sources ...iter.Seq2[T, error]) iter.Seq2[T, error]
 	}
 }
 
-func iterWithProgress[T any](source iter.Seq2[T, error], total int, name string) iter.Seq2[T, error] {
-	bar := pb.New(total)
-	bar.Set(pb.Terminal, false)
-	bar.Set("prefix", name)
-	bar.SetRefreshRate(time.Second)
-	bar.SetTemplate(pb.Full)
-	bar.SetWidth(80)
-	bar.SetWriter(&slogWriter{
-		logger: slog.Default(),
-	})
-
+func iterWithProgress[T any](source iter.Seq2[T, error], stage *progress.Stage) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
-		bar.Start()
-		defer bar.Finish()
-
 		for item, err := range source {
 			if !yield(item, err) {
 				return
 			}
-			bar.Increment()
+			stage.Add(1)
 		}
 	}
 }
@@ -245,14 +246,4 @@ func castIterToObject[I osm.Object](source iter.Seq2[I, error]) iter.Seq2[osm.Ob
 			}
 		}
 	}
-}
-
-type slogWriter struct {
-	level  slog.Level
-	logger *slog.Logger
-}
-
-func (w *slogWriter) Write(p []byte) (n int, err error) {
-	w.logger.Log(context.Background(), w.level, string(p))
-	return len(p), nil
 }

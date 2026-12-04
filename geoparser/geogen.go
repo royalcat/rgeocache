@@ -17,6 +17,7 @@ import (
 	"github.com/royalcat/rgeocache/geomodel"
 	"github.com/royalcat/rgeocache/internal/bordertree"
 	"github.com/royalcat/rgeocache/internal/idset"
+	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/royalcat/rgeocache/internal/spool"
 	"github.com/royalcat/rgeocache/internal/strtab"
 	"golang.org/x/sync/errgroup"
@@ -139,6 +140,9 @@ func (f *GeoGen) ParseOSMData(outputs []ParseOutput) error {
 	wayItems := make(chan parseItem, 10)
 	nodeItems := make(chan parseItem, 10)
 
+	parseProgress := f.config.Progress.Group("parse")
+	defer parseProgress.Done()
+
 	var wg errgroup.Group
 	wg.Go(func() error {
 		return f.collectWorker(wayItems, sp, table, true)
@@ -149,10 +153,10 @@ func (f *GeoGen) ParseOSMData(outputs []ParseOutput) error {
 	wg.Go(func() error {
 		defer close(wayItems)
 		defer close(nodeItems)
-		if err := f.fillRelCache(); err != nil {
+		if err := f.fillRelCache(parseProgress); err != nil {
 			return err
 		}
-		return f.parseDatabase(wayItems, nodeItems)
+		return f.parseDatabase(wayItems, nodeItems, parseProgress)
 	})
 	if err := wg.Wait(); err != nil {
 		_ = sp.Close()
@@ -171,13 +175,16 @@ func (f *GeoGen) ParseOSMData(outputs []ParseOutput) error {
 	if err != nil {
 		return err
 	}
-	if err := appendNodePoints(spoolDir, table, nodeReader, nodeTable); err != nil {
+	appendProgress := parseProgress.Counter("append address nodes", int64(nodeReader.NumPoints()), progress.Count)
+	if err := appendNodePoints(spoolDir, table, nodeReader, nodeTable, appendProgress); err != nil {
 		return err
 	}
+	appendProgress.Done()
 	nodeTable = nil
 	if err := os.RemoveAll(nodeDir); err != nil {
 		return err
 	}
+	parseProgress.Done()
 
 	// The border trees and duplicate sets are parse-only and large. Release
 	// them before the writer allocates its index arrays.
@@ -210,9 +217,11 @@ func (f *GeoGen) ParseOSMData(outputs []ParseOutput) error {
 		// The writer keeps several whole-cache index arrays live at once. A
 		// lower GC target halves that headroom; the phases are I/O bound, so
 		// the extra collections cost little.
+		writeProgress := f.config.Progress.Group("write v2 cache")
 		previous := debug.SetGCPercent(50)
-		err := writeV2Output(spoolReader, table, zones, meta, output.Writer, spoolDir)
+		err := writeV2Output(spoolReader, table, zones, meta, output.Writer, spoolDir, writeProgress)
 		debug.SetGCPercent(previous)
+		writeProgress.Done()
 		if err != nil {
 			return err
 		}

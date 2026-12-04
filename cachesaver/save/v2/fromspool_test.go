@@ -105,7 +105,7 @@ func TestWriteSpoolMatchesSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	var spooled bytes.Buffer
-	if err := WriteSpool(&spooled, sr, table, nil, meta, dir); err != nil {
+	if err := WriteSpool(&spooled, sr, table, nil, meta, dir, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -157,7 +157,7 @@ func TestCanonicalizePicksLowestClaimSeq(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	canonical, groups, err := canonicalizePoints(sr, dir)
+	canonical, groups, err := canonicalizePoints(sr, dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestCanonicalizePrefersNamedStreet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	canonical, _, err := canonicalizePoints(sr, dir)
+	canonical, _, err := canonicalizePoints(sr, dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

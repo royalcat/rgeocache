@@ -2,11 +2,13 @@ package test
 
 import (
 	"context"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/royalcat/osmpbfdb"
 	cachemodel "github.com/royalcat/rgeocache/cachesaver/model"
@@ -14,6 +16,7 @@ import (
 	"github.com/royalcat/rgeocache/fgeocode"
 	"github.com/royalcat/rgeocache/geocoder"
 	"github.com/royalcat/rgeocache/geoparser"
+	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/thejerf/slogassert"
 	"golang.org/x/exp/mmap"
 )
@@ -62,7 +65,17 @@ func TestLondon(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	gg, err := geoparser.NewGeoGen(osmdb, geoparser.ConfigDefault())
+	var progressLog strings.Builder
+	progressTracker := progress.New("test generate", progress.Options{
+		Mode:          progress.Plain,
+		Logger:        slog.New(slog.NewTextHandler(&progressLog, nil)),
+		PlainInterval: time.Hour,
+	})
+	defer progressTracker.Close()
+
+	config := geoparser.ConfigDefault()
+	config.Progress = progressTracker
+	gg, err := geoparser.NewGeoGen(osmdb, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,6 +85,19 @@ func TestLondon(t *testing.T) {
 		t.Fatal(err)
 	}
 	pointsFileOut.Close()
+	progressTracker.Close()
+
+	for _, want := range []string{
+		"parse/nodes and ways/nodes",
+		"parse/relations",
+		"write v2 cache/canonicalize road nodes/merge road nodes",
+		"write v2 cache/write point records",
+		"write v2 cache/write road graph/write graph edges",
+	} {
+		if !strings.Contains(progressLog.String(), want) {
+			t.Errorf("progress output missing %q:\n%s", want, progressLog.String())
+		}
+	}
 
 	t.Log("Checking road graph section")
 

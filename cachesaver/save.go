@@ -8,6 +8,7 @@ import (
 	cachemodel "github.com/royalcat/rgeocache/cachesaver/model"
 	savev1 "github.com/royalcat/rgeocache/cachesaver/save/v1"
 	savev2 "github.com/royalcat/rgeocache/cachesaver/save/v2"
+	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/royalcat/rgeocache/internal/spool"
 	"github.com/royalcat/rgeocache/internal/strtab"
 )
@@ -56,6 +57,7 @@ func SaveV2FromSpool(
 	meta cachemodel.Metadata,
 	w io.Writer,
 	workDir string,
+	prog *progress.Stage,
 ) error {
 	if _, err := w.Write(MAGIC_BYTES); err != nil {
 		return err
@@ -63,5 +65,5 @@ func SaveV2FromSpool(
 	if err := binary.Write(w, binary.LittleEndian, savev2.COMPATIBILITY_LEVEL); err != nil {
 		return err
 	}
-	return savev2.WriteSpool(w, sp, table, zones, meta, workDir)
+	return savev2.WriteSpool(w, sp, table, zones, meta, workDir, prog)
 }

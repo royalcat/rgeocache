@@ -64,6 +64,7 @@ func simplifyGraphCore(
 	edges edgeSource,
 	nodeCoords []graphPoint,
 	nodeCount int,
+	onChain func(),
 	emit func(graphEdge) error,
 ) ([]uint64, error) {
 	if nodeCount < 0 {
@@ -168,6 +169,9 @@ func simplifyGraphCore(
 	}
 
 	for start := 0; start < edges.Len(); start++ {
+		if onChain != nil {
+			onChain()
+		}
 		if isVisited(start) {
 			continue
 		}
@@ -346,7 +350,7 @@ func simplifyGraph(points []rawPoint, edges []rawEdge, maxGraphNode uint32) ([]r
 	}
 
 	newEdges := make([]rawEdge, 0, len(edges))
-	keep, err := simplifyGraphCore(sliceEdges(ge), nodeCoords, nodeCount, func(e graphEdge) error {
+	keep, err := simplifyGraphCore(sliceEdges(ge), nodeCoords, nodeCount, nil, func(e graphEdge) error {
 		newEdges = append(newEdges, rawEdge{
 			fromNode: e.from,
 			toNode:   e.to,
