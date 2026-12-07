@@ -42,7 +42,7 @@ func PrintCacheAnalysis(r io.Reader) error {
 
 	var metadata savev1proto.CacheMetadata
 	if err := readProto(r, header.MetadataSize, &metadata); err != nil {
-		fmt.Errorf("Failed to read metadata: %s", err.Error())
+		return fmt.Errorf("v2 analyze: failed to read metadata: %w", err)
 	}
 
 	fmt.Printf("Metadata: %v\n", metadata.String())
