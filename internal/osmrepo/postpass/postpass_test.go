@@ -570,22 +570,8 @@ func TestPageSizeClamp(t *testing.T) {
 	}
 }
 
-func TestWaysAndRelationsUnsupported(t *testing.T) {
+func TestRelationsUnsupported(t *testing.T) {
 	repo := newTestRepository(t, "http://127.0.0.1:1", nil)
-
-	var wayCalls int
-	for way, err := range repo.IterWays() {
-		wayCalls++
-		if way != nil {
-			t.Errorf("IterWays yielded %v, want nil", way)
-		}
-		if !errors.Is(err, osmrepo.ErrUnsupported) {
-			t.Errorf("IterWays error = %v, want osmrepo.ErrUnsupported", err)
-		}
-	}
-	if wayCalls != 1 {
-		t.Errorf("IterWays yielded %d times, want 1", wayCalls)
-	}
 
 	var relCalls int
 	for rel, err := range repo.IterRelations() {

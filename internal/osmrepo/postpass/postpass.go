@@ -1,9 +1,10 @@
 // Package postpass implements osmrepo.Source on top of a Postpass
 // (https://postpass.geofabrik.de) SQL endpoint.
 //
-// Phase 1 serves address nodes only: IterNodes and GetNode read
-// postpass_point, while IterWays and IterRelations report
-// osmrepo.ErrUnsupported until their phases land.
+// IterNodes and GetNode read postpass_point. IterWays merges postpass_line and
+// postpass_polygon, and GetWay looks a way up in both tables, so every way
+// carries the generator's exact OSM node ids and coordinates. IterRelations
+// still reports osmrepo.ErrUnsupported until its phase lands.
 //
 // Every response carries a replication timestamp in postpass_properties. A
 // single Repository remembers the first non-empty timestamp and rejects later
@@ -17,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -64,6 +66,9 @@ type Config struct {
 	// RetryDelay is the wait between attempts when the server sends no
 	// Retry-After header. Zero selects DefaultRetryDelay.
 	RetryDelay time.Duration
+	// Logger receives per-object warnings about malformed or unusable ways.
+	// Nil selects slog.Default().
+	Logger *slog.Logger
 }
 
 // Repository is an osmrepo.Source backed by a Postpass SQL endpoint.
@@ -75,6 +80,7 @@ type Repository struct {
 	userAgent  string
 	maxRetries int
 	retryDelay time.Duration
+	logger     *slog.Logger
 	client     *http.Client
 
 	mu        sync.Mutex
@@ -83,6 +89,7 @@ type Repository struct {
 
 var (
 	_ osmrepo.Source         = (*Repository)(nil)
+	_ osmrepo.WaySource      = (*Repository)(nil)
 	_ osmrepo.NodeSource     = (*Repository)(nil)
 	_ osmrepo.MetadataSource = (*Repository)(nil)
 )
@@ -111,6 +118,7 @@ func New(cfg Config) (*Repository, error) {
 		userAgent:  cfg.UserAgent,
 		maxRetries: cfg.MaxRetries,
 		retryDelay: cfg.RetryDelay,
+		logger:     cfg.Logger,
 	}
 	if r.url == "" {
 		r.url = DefaultURL
@@ -140,6 +148,9 @@ func New(cfg Config) (*Repository, error) {
 	if r.retryDelay <= 0 {
 		r.retryDelay = DefaultRetryDelay
 	}
+	if r.logger == nil {
+		r.logger = slog.Default()
+	}
 	r.client = &http.Client{Timeout: r.timeout}
 
 	return r, nil
@@ -168,14 +179,7 @@ func validateBBox(b orb.Bound) error {
 	return nil
 }
 
-// IterWays is not implemented in phase 1.
-func (r *Repository) IterWays() iter.Seq2[*osm.Way, error] {
-	return func(yield func(*osm.Way, error) bool) {
-		yield(nil, osmrepo.ErrUnsupported)
-	}
-}
-
-// IterRelations is not implemented in phase 1.
+// IterRelations is not implemented yet; relations land in a later phase.
 func (r *Repository) IterRelations() iter.Seq2[*osm.Relation, error] {
 	return func(yield func(*osm.Relation, error) bool) {
 		yield(nil, osmrepo.ErrUnsupported)
