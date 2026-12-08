@@ -5,6 +5,7 @@
   "forward-geocoding",
   "low-memory-cache",
   "master",
+  "osm-repository",
   "road-graph",
   "rust-server",
   "stream-points-saving",
