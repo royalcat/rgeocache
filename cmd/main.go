@@ -26,7 +26,9 @@ import (
 	"github.com/royalcat/rgeocache/geocoder"
 	"github.com/royalcat/rgeocache/geoparser"
 	"github.com/royalcat/rgeocache/internal/diskcheck"
+	"github.com/royalcat/rgeocache/internal/osmrepo"
 	"github.com/royalcat/rgeocache/internal/osmrepo/pbf"
+	"github.com/royalcat/rgeocache/internal/osmrepo/postpass"
 	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/royalcat/rgeocache/internal/stats"
 	"github.com/royalcat/rgeocache/internal/telemetry"
@@ -113,6 +115,35 @@ func main() {
 						Name:      "input",
 						Aliases:   []string{"i"},
 						TakesFile: true,
+						Usage:     "OSM PBF input files; mutually exclusive with --postpass-bbox",
+					},
+					&cli.StringFlag{
+						Name:  "postpass-bbox",
+						Usage: "read OSM data from a Postpass endpoint inside minLon,minLat,maxLon,maxLat instead of PBF inputs",
+					},
+					&cli.StringFlag{
+						Name:        "postpass-url",
+						Value:       postpass.DefaultURL,
+						DefaultText: postpass.DefaultURL,
+						Usage:       "Postpass interpreter endpoint used with --postpass-bbox",
+					},
+					&cli.IntFlag{
+						Name:        "postpass-page-size",
+						Value:       postpass.DefaultPageSize,
+						DefaultText: strconv.Itoa(postpass.DefaultPageSize),
+						Usage:       "rows fetched per Postpass query",
+					},
+					&cli.DurationFlag{
+						Name:        "postpass-timeout",
+						Value:       postpass.DefaultTimeout,
+						DefaultText: postpass.DefaultTimeout.String(),
+						Usage:       "timeout of one Postpass HTTP request",
+					},
+					&cli.IntFlag{
+						Name:        "postpass-max-retries",
+						Value:       postpass.DefaultMaxRetries,
+						DefaultText: strconv.Itoa(postpass.DefaultMaxRetries),
+						Usage:       "retries of a retryable Postpass response",
 					},
 					&cli.IntFlag{
 						Name:        "threads",
@@ -360,29 +391,26 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 		defer pprof.StopCPUProfile()
 	}
 
-	inputs := cmd.StringSlice("input")
-	log.Info("Input maps", "maps", inputs)
-
-	if !cmd.Bool("skip-disk-check") {
-		if err := checkDiskSpace(log, inputs, spoolDir, v2Path); err != nil {
-			return err
+	postpassFlags := make([]string, 0, 4)
+	for _, name := range []string{"postpass-url", "postpass-page-size", "postpass-timeout", "postpass-max-retries"} {
+		if cmd.IsSet(name) {
+			postpassFlags = append(postpassFlags, name)
 		}
 	}
-
-	inputsReaders := make([]io.ReaderAt, 0, len(inputs))
-	openStage := progressTracker.Counter("open OSM data", 0, progress.Bytes)
-	defer openStage.Done()
-	var totalInputBytes int64
-	for _, input := range inputs {
-		file, err := mmap.Open(input)
-		if err != nil {
-			return err
-		}
-		defer file.Close()
-		totalInputBytes += int64(file.Len())
-		inputsReaders = append(inputsReaders, &countingReaderAt{ReaderAt: file, add: openStage.Add})
+	plan, err := selectSource(sourceOptions{
+		Inputs:             cmd.StringSlice("input"),
+		PostpassBBoxSet:    cmd.IsSet("postpass-bbox"),
+		PostpassBBox:       cmd.String("postpass-bbox"),
+		PostpassFlags:      postpassFlags,
+		PostpassURL:        cmd.String("postpass-url"),
+		PostpassPageSize:   cmd.Int("postpass-page-size"),
+		PostpassTimeout:    cmd.Duration("postpass-timeout"),
+		PostpassMaxRetries: cmd.Int("postpass-max-retries"),
+		Locale:             preferredLocalization,
+	})
+	if err != nil {
+		return err
 	}
-	openStage.SetTotal(totalInputBytes)
 
 	log.Info("Tuning GC for bounded batch generation")
 	err = tuneGC()
@@ -390,17 +418,59 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 		log.Error("Error tuning gc", "error", err)
 	}
 
-	osmdb, err := osmpbfdb.OpenMultiDB(inputsReaders, osmpbfdb.Config{
-		SkipInfo:  true,
-		CacheType: osmpbfdb.CacheTypeWeak,
+	var repo osmrepo.Source
+	if plan.Postpass != nil {
+		log.Info("Input source",
+			"source", "postpass",
+			"url", plan.Postpass.URL,
+			"bbox", plan.Postpass.BBox,
+			"page_size", plan.Postpass.PageSize,
+			"locale", plan.Postpass.Locale,
+		)
+		postpassRepo, err := postpass.New(*plan.Postpass)
+		if err != nil {
+			return err
+		}
+		repo = postpassRepo
+	} else {
+		inputs := plan.Inputs
+		log.Info("Input maps", "maps", inputs)
 
-		CoordCacheBytes:  coordCacheBytes(cmd.Int("osm-cache-mb")),
-		CoordCachePolicy: osmpbfdb.CoordCachePolicy(cmd.String("osm-cache-policy")),
-	})
-	openStage.Done()
-	if err != nil {
-		return err
+		if !cmd.Bool("skip-disk-check") {
+			if err := checkDiskSpace(log, inputs, spoolDir, v2Path); err != nil {
+				return err
+			}
+		}
+
+		inputsReaders := make([]io.ReaderAt, 0, len(inputs))
+		openStage := progressTracker.Counter("open OSM data", 0, progress.Bytes)
+		defer openStage.Done()
+		var totalInputBytes int64
+		for _, input := range inputs {
+			file, err := mmap.Open(input)
+			if err != nil {
+				return err
+			}
+			defer file.Close()
+			totalInputBytes += int64(file.Len())
+			inputsReaders = append(inputsReaders, &countingReaderAt{ReaderAt: file, add: openStage.Add})
+		}
+		openStage.SetTotal(totalInputBytes)
+
+		osmdb, err := osmpbfdb.OpenMultiDB(inputsReaders, osmpbfdb.Config{
+			SkipInfo:  true,
+			CacheType: osmpbfdb.CacheTypeWeak,
+
+			CoordCacheBytes:  coordCacheBytes(cmd.Int("osm-cache-mb")),
+			CoordCachePolicy: osmpbfdb.CoordCachePolicy(cmd.String("osm-cache-policy")),
+		})
+		openStage.Done()
+		if err != nil {
+			return err
+		}
+		repo = pbf.New(osmdb)
 	}
+	defer func() { _ = repo.Close() }()
 
 	cacheFormat := cmd.String("cache-format")
 	if cacheFormat == "v2" {
@@ -419,7 +489,7 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 	}
 	config.DateCreated = dateCreated
 
-	geoGen, err := geoparser.NewGeoGen(pbf.New(osmdb), config)
+	geoGen, err := geoparser.NewGeoGen(repo, config)
 	if err != nil {
 		return fmt.Errorf("error creating geoGen: %w", err)
 	}

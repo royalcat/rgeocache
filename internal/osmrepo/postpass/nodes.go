@@ -28,7 +28,7 @@ func (r *Repository) nodesSQL(last int64) string {
 		"  AND geom && " + envelopeExpr(r.bbox) + "\n" +
 		"  AND osm_id > " + strconv.FormatInt(last, 10) + "\n" +
 		"ORDER BY osm_id\n" +
-		"LIMIT " + strconv.Itoa(r.pageSize) + ";"
+		"LIMIT " + strconv.Itoa(r.pageSize)
 }
 
 // nodeSQL selects one address node by id, with no bbox restriction.
@@ -39,7 +39,7 @@ func nodeSQL(id osm.NodeID) string {
 		"       tags AS tags\n" +
 		"FROM postpass_point\n" +
 		"WHERE osm_id = " + strconv.FormatInt(int64(id), 10) + "\n" +
-		"LIMIT 1;"
+		"LIMIT 1"
 }
 
 // sqlFloat renders a float for SQL without an exponent.

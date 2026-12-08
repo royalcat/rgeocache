@@ -44,7 +44,7 @@ func (r *Repository) relationGeometrySQL(last int64) string {
 		"  )\n" +
 		"  AND p.osm_id > " + strconv.FormatInt(last, 10) + "\n" +
 		"ORDER BY p.osm_id\n" +
-		"LIMIT " + strconv.Itoa(r.pageSize) + ";"
+		"LIMIT " + strconv.Itoa(r.pageSize)
 }
 
 // relationLocalizationSQL selects one page of name-translation relations,
@@ -63,7 +63,7 @@ func (r *Repository) relationLocalizationSQL(last int64) string {
 		"  AND tags ? 'name:" + r.locale + "'\n" +
 		"  AND id > " + strconv.FormatInt(last, 10) + "\n" +
 		"ORDER BY id\n" +
-		"LIMIT " + strconv.Itoa(r.pageSize) + ";"
+		"LIMIT " + strconv.Itoa(r.pageSize)
 }
 
 // resetRelationPolygons drops the polygons recorded by a previous call. It is

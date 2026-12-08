@@ -44,7 +44,7 @@ func (r *Repository) lineWaysSQL(last int64) string {
 		"  AND l.geom && " + envelopeExpr(r.bbox) + "\n" +
 		"  AND l.osm_id > " + strconv.FormatInt(last, 10) + "\n" +
 		"ORDER BY l.osm_id\n" +
-		"LIMIT " + strconv.Itoa(r.pageSize) + ";"
+		"LIMIT " + strconv.Itoa(r.pageSize)
 }
 
 // polygonWaysSQL selects one page of polygon ways inside the configured bbox,
@@ -62,7 +62,7 @@ func (r *Repository) polygonWaysSQL(last int64) string {
 		"  AND p.geom && " + envelopeExpr(r.bbox) + "\n" +
 		"  AND p.osm_id > " + strconv.FormatInt(last, 10) + "\n" +
 		"ORDER BY p.osm_id\n" +
-		"LIMIT " + strconv.Itoa(r.pageSize) + ";"
+		"LIMIT " + strconv.Itoa(r.pageSize)
 }
 
 // wayLookupSQL selects one way by id, with no bbox restriction. Both Postpass
@@ -77,7 +77,7 @@ func wayLookupSQL(id osm.WayID) string {
 		"LEFT JOIN postpass_line l ON l.osm_type = 'W' AND l.osm_id = w.id\n" +
 		"LEFT JOIN postpass_polygon p ON p.osm_type = 'W' AND p.osm_id = w.id\n" +
 		"WHERE w.id = " + strconv.FormatInt(int64(id), 10) + "\n" +
-		"LIMIT 1;"
+		"LIMIT 1"
 }
 
 // IterWays yields the generator's ways inside the configured bbox, ordered by

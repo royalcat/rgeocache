@@ -13,6 +13,9 @@
 // single Repository remembers the first non-empty timestamp and rejects later
 // responses from a different replication state, so one run cannot mix data
 // from two snapshots. Empty timestamps are ignored.
+//
+// The endpoint rejects a trailing semicolon in the submitted SQL, so the query
+// builders below omit it.
 package postpass
 
 import (

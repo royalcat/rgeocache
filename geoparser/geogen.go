@@ -203,9 +203,7 @@ func (f *GeoGen) ParseOSMData(outputs []ParseOutput) error {
 		return err
 	}
 
-	if f.config.DateCreated.IsZero() {
-		f.config.DateCreated = time.Now()
-	}
+	f.config.DateCreated = cacheDateCreated(f.config.DateCreated, f.repo)
 	meta := cachemodel.Metadata{
 		Version:     f.config.Version,
 		Locale:      f.config.PreferredLocalization,
@@ -229,6 +227,21 @@ func (f *GeoGen) ParseOSMData(outputs []ParseOutput) error {
 
 	success = true
 	return nil
+}
+
+// cacheDateCreated resolves the cache creation timestamp: an explicitly
+// configured date wins, then the repository's own timestamp (for example the
+// Postpass replication state), then the current time.
+func cacheDateCreated(configured time.Time, repo osmrepo.Source) time.Time {
+	if !configured.IsZero() {
+		return configured
+	}
+	if source, ok := repo.(osmrepo.MetadataSource); ok {
+		if date := source.Metadata().DateCreated; !date.IsZero() {
+			return date
+		}
+	}
+	return time.Now()
 }
 
 // UnsupportedFormatError is returned by ParseOSMData for formats it cannot

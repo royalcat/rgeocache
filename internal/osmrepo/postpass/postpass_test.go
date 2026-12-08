@@ -570,6 +570,27 @@ func TestPageSizeClamp(t *testing.T) {
 	}
 }
 
+// TestQueriesHaveNoTrailingSemicolon pins the endpoint requirement: Postpass
+// answers HTTP 400 "pq: syntax error at or near \";\"" for a query that ends
+// with one.
+func TestQueriesHaveNoTrailingSemicolon(t *testing.T) {
+	repo := newTestRepository(t, "http://127.0.0.1:1", func(c *Config) { c.Locale = "ru" })
+	queries := map[string]string{
+		"nodes":         repo.nodesSQL(0),
+		"node":          nodeSQL(1),
+		"line ways":     repo.lineWaysSQL(0),
+		"polygon ways":  repo.polygonWaysSQL(0),
+		"way lookup":    wayLookupSQL(1),
+		"relations":     repo.relationGeometrySQL(0),
+		"localizations": repo.relationLocalizationSQL(0),
+	}
+	for name, query := range queries {
+		if strings.HasSuffix(strings.TrimSpace(query), ";") {
+			t.Errorf("%s query ends with a semicolon:\n%s", name, query)
+		}
+	}
+}
+
 func TestCountsAreZero(t *testing.T) {
 	repo := newTestRepository(t, "http://127.0.0.1:1", nil)
 	if got := repo.CountNodes(); got != 0 {
