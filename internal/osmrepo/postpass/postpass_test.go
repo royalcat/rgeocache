@@ -570,24 +570,6 @@ func TestPageSizeClamp(t *testing.T) {
 	}
 }
 
-func TestRelationsUnsupported(t *testing.T) {
-	repo := newTestRepository(t, "http://127.0.0.1:1", nil)
-
-	var relCalls int
-	for rel, err := range repo.IterRelations() {
-		relCalls++
-		if rel != nil {
-			t.Errorf("IterRelations yielded %v, want nil", rel)
-		}
-		if !errors.Is(err, osmrepo.ErrUnsupported) {
-			t.Errorf("IterRelations error = %v, want osmrepo.ErrUnsupported", err)
-		}
-	}
-	if relCalls != 1 {
-		t.Errorf("IterRelations yielded %d times, want 1", relCalls)
-	}
-}
-
 func TestCountsAreZero(t *testing.T) {
 	repo := newTestRepository(t, "http://127.0.0.1:1", nil)
 	if got := repo.CountNodes(); got != 0 {

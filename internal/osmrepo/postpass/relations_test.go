@@ -1,0 +1,703 @@
+package postpass
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/paulmach/orb"
+	"github.com/paulmach/osm"
+)
+
+// relationQueryLog records the SQL of every relation request, grouped by query
+// kind and counted per kind so a fake endpoint can answer page by page.
+type relationQueryLog struct {
+	mu     sync.Mutex
+	byKind map[string][]string
+	pages  map[string]int
+}
+
+func newRelationQueryLog() *relationQueryLog {
+	return &relationQueryLog{byKind: make(map[string][]string), pages: make(map[string]int)}
+}
+
+func (l *relationQueryLog) record(kind, sql string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.byKind[kind] = append(l.byKind[kind], sql)
+	l.pages[kind]++
+	return l.pages[kind]
+}
+
+func (l *relationQueryLog) queries(kind string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.byKind[kind])
+}
+
+// relationQueryKind classifies a Postpass query by the stream it belongs to.
+// The geometry check comes before the generic postpass_polygon check because
+// ways read the same table with a different osm_type.
+func relationQueryKind(sql string) string {
+	switch {
+	case strings.Contains(sql, "FROM planet_osm_rels"):
+		return "localization"
+	case strings.Contains(sql, "FROM postpass_polygon p") && strings.Contains(sql, "p.osm_type = 'R'"):
+		return "geometry"
+	case strings.Contains(sql, "FROM postpass_point"):
+		return "node"
+	case strings.Contains(sql, "postpass_line") || strings.Contains(sql, "postpass_polygon"):
+		return "way"
+	default:
+		return "other"
+	}
+}
+
+// serveRelations starts a Postpass endpoint that answers every request with the
+// rows respond returns for its query kind and 1-based page number.
+func serveRelations(t *testing.T, respond func(kind string, page int, sql string) []string) (*httptest.Server, *relationQueryLog) {
+	t.Helper()
+	log := newRelationQueryLog()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req := capturePost(t, r)
+		kind := relationQueryKind(req.data)
+		page := log.record(kind, req.data)
+		writePostpass(t, w, testTimestamp, respond(kind, page, req.data)...)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, log
+}
+
+func newRelationRepository(t *testing.T, serverURL string, mutate func(*Config)) (*Repository, *lockedBuffer) {
+	t.Helper()
+	logs := new(lockedBuffer)
+	repo := newTestRepository(t, serverURL, func(c *Config) {
+		c.Logger = slog.New(slog.NewTextHandler(logs, nil))
+		if mutate != nil {
+			mutate(c)
+		}
+	})
+	return repo, logs
+}
+
+// relationRowJSON builds one Postpass relation row. fields overrides or adds
+// columns; a nil map leaves the row with only id and tags.
+func relationRowJSON(t *testing.T, id int64, tags map[string]string, fields map[string]any) string {
+	t.Helper()
+	row := map[string]any{
+		"id":   id,
+		"tags": tags,
+	}
+	for key, value := range fields {
+		row[key] = value
+	}
+	data, err := json.Marshal(row)
+	if err != nil {
+		t.Fatalf("marshal relation row: %v", err)
+	}
+	return string(data)
+}
+
+// geometryRelationRow builds a geometry-stream row with WKB-encoded geom.
+func geometryRelationRow(t *testing.T, id int64, tags map[string]string, geom orb.Geometry) string {
+	t.Helper()
+	return relationRowJSON(t, id, tags, map[string]any{"geom": encodeWKBBase64(t, geom)})
+}
+
+// localizationRelationRow builds a planet_osm_rels row: id and tags only.
+func localizationRelationRow(t *testing.T, id int64, tags map[string]string) string {
+	t.Helper()
+	return relationRowJSON(t, id, tags, nil)
+}
+
+func relationIDs(rels []*osm.Relation) []osm.RelationID {
+	ids := make([]osm.RelationID, len(rels))
+	for i, rel := range rels {
+		ids[i] = rel.ID
+	}
+	return ids
+}
+
+func collectRelations(t *testing.T, repo *Repository) []*osm.Relation {
+	t.Helper()
+	var rels []*osm.Relation
+	for rel, err := range repo.IterRelations() {
+		if err != nil {
+			t.Fatalf("IterRelations: %v", err)
+		}
+		if rel == nil {
+			t.Fatal("IterRelations yielded a nil relation without an error")
+		}
+		rels = append(rels, rel)
+	}
+	return rels
+}
+
+func testRelationPolygon() orb.MultiPolygon {
+	return orb.MultiPolygon{
+		{{{1, 1}, {2, 1}, {2, 2}, {1, 1}}},
+	}
+}
+
+func TestIterRelationsGeometryAndLocalization(t *testing.T) {
+	poly := testRelationPolygon()
+	geometryRow := geometryRelationRow(t, 2, map[string]string{
+		"type":        "boundary",
+		"admin_level": "4",
+		"name":        "Test Region",
+	}, poly)
+	localizationRow := localizationRelationRow(t, 1, map[string]string{
+		"type":    "associatedStreet",
+		"name":    "Main Street",
+		"name:ru": "Главная улица",
+	})
+
+	srv, queries := serveRelations(t, func(kind string, page int, sql string) []string {
+		if page > 1 {
+			return nil
+		}
+		switch kind {
+		case "geometry":
+			return []string{geometryRow}
+		case "localization":
+			return []string{localizationRow}
+		default:
+			t.Errorf("unexpected %s query", kind)
+			return nil
+		}
+	})
+
+	repo, _ := newRelationRepository(t, srv.URL, func(c *Config) { c.Locale = "ru" })
+	rels := collectRelations(t, repo)
+	if got, want := relationIDs(rels), []osm.RelationID{1, 2}; !slices.Equal(got, want) {
+		t.Fatalf("relation ids = %v, want %v", got, want)
+	}
+
+	localized := rels[0]
+	if got, want := localized.Tags.Find("type"), "associatedStreet"; got != want {
+		t.Errorf("localization type = %q, want %q", got, want)
+	}
+	if !localized.Visible {
+		t.Error("localization relation is not visible")
+	}
+	if _, ok := repo.RelationPolygon(localized); ok {
+		t.Error("RelationPolygon returned a polygon for a localization relation")
+	}
+
+	geometry := rels[1]
+	if geometry.ID != 2 {
+		t.Errorf("geometry relation id = %d, want 2", geometry.ID)
+	}
+	if !geometry.Visible {
+		t.Error("geometry relation is not visible")
+	}
+	if got, want := geometry.Tags.Find("admin_level"), "4"; got != want {
+		t.Errorf("admin_level = %q, want %q", got, want)
+	}
+	if got, want := geometry.Tags.Find("name"), "Test Region"; got != want {
+		t.Errorf("name = %q, want %q", got, want)
+	}
+	stored, ok := repo.RelationPolygon(geometry)
+	if !ok {
+		t.Fatal("RelationPolygon returned false for a geometry relation")
+	}
+	if !stored.Equal(poly) {
+		t.Errorf("RelationPolygon = %v, want %v", stored, poly)
+	}
+
+	if _, ok := repo.RelationPolygon(&osm.Relation{ID: 999}); ok {
+		t.Error("RelationPolygon returned a polygon for an unknown relation")
+	}
+	if _, ok := repo.RelationPolygon(nil); ok {
+		t.Error("RelationPolygon returned a polygon for a nil relation")
+	}
+
+	geometryQueries := queries.queries("geometry")
+	if len(geometryQueries) != 1 {
+		t.Fatalf("got %d geometry queries, want 1", len(geometryQueries))
+	}
+	for _, want := range []string{
+		"FROM postpass_polygon p",
+		"p.osm_type = 'R'",
+		"p.tags->>'type' IN ('multipolygon','boundary')",
+		"p.tags->>'admin_level' IN ('2','4')",
+		"p.tags->>'place' IN ('city','town','village','hamlet','isolated_dwelling','farm')",
+		"p.tags->>'landuse' IN ('quarry','industrial')",
+		"p.tags->>'boundary' = 'protected_area'",
+		"p.tags ? 'building' AND p.tags ? 'addr:housenumber' AND p.tags ? 'addr:street'",
+		"ST_MakeEnvelope(-10,-5,10,5,4326)",
+		"p.osm_id > 0",
+		"ORDER BY p.osm_id",
+		"LIMIT 1000",
+	} {
+		if !strings.Contains(geometryQueries[0], want) {
+			t.Errorf("geometry query missing %q:\n%s", want, geometryQueries[0])
+		}
+	}
+
+	localizationQueries := queries.queries("localization")
+	if len(localizationQueries) != 1 {
+		t.Fatalf("got %d localization queries, want 1", len(localizationQueries))
+	}
+	for _, want := range []string{
+		"FROM planet_osm_rels",
+		"tags->>'type' IN ('associatedStreet','route')",
+		"tags ? 'name'",
+		"tags ? 'name:ru'",
+		"id > 0",
+		"ORDER BY id",
+		"LIMIT 1000",
+	} {
+		if !strings.Contains(localizationQueries[0], want) {
+			t.Errorf("localization query missing %q:\n%s", want, localizationQueries[0])
+		}
+	}
+}
+
+func TestIterRelationsAreaAndBuildingRelations(t *testing.T) {
+	cases := []struct {
+		id   int64
+		tags map[string]string
+		poly orb.MultiPolygon
+	}{
+		{
+			id:   10,
+			tags: map[string]string{"type": "multipolygon", "place": "city", "name": "Pleasantville"},
+			poly: orb.MultiPolygon{{{{10, 10}, {11, 10}, {11, 11}, {10, 10}}}},
+		},
+		{
+			id:   11,
+			tags: map[string]string{"type": "multipolygon", "landuse": "industrial", "name": "Factory"},
+			poly: orb.MultiPolygon{{{{20, 20}, {21, 20}, {21, 21}, {20, 20}}}},
+		},
+		{
+			id:   12,
+			tags: map[string]string{"type": "boundary", "boundary": "protected_area", "name": "Reserve"},
+			poly: orb.MultiPolygon{{{{30, 30}, {31, 30}, {31, 31}, {30, 30}}}},
+		},
+		{
+			id: 13,
+			tags: map[string]string{
+				"type":             "multipolygon",
+				"building":         "yes",
+				"addr:housenumber": "1",
+				"addr:street":      "Main Street",
+			},
+			poly: orb.MultiPolygon{{{{40, 40}, {41, 40}, {41, 41}, {40, 40}}}},
+		},
+	}
+
+	rows := make([]string, len(cases))
+	for i, tc := range cases {
+		rows[i] = geometryRelationRow(t, tc.id, tc.tags, tc.poly)
+	}
+
+	srv, _ := serveRelations(t, func(kind string, page int, sql string) []string {
+		if kind != "geometry" {
+			t.Errorf("unexpected %s query", kind)
+			return nil
+		}
+		if page > 1 {
+			return nil
+		}
+		return rows
+	})
+
+	repo, _ := newRelationRepository(t, srv.URL, nil)
+	rels := collectRelations(t, repo)
+	if len(rels) != len(cases) {
+		t.Fatalf("got %d relations, want %d", len(rels), len(cases))
+	}
+	for i, tc := range cases {
+		if rels[i].ID != osm.RelationID(tc.id) {
+			t.Errorf("relation %d id = %d, want %d", i, rels[i].ID, tc.id)
+		}
+		stored, ok := repo.RelationPolygon(rels[i])
+		if !ok {
+			t.Errorf("relation %d has no stored polygon", tc.id)
+			continue
+		}
+		if !stored.Equal(tc.poly) {
+			t.Errorf("relation %d polygon = %v, want %v", tc.id, stored, tc.poly)
+		}
+	}
+}
+
+func TestIterRelationsMergeOrder(t *testing.T) {
+	geometryRows := []string{
+		geometryRelationRow(t, 2, map[string]string{"type": "multipolygon", "place": "town", "name": "Two"},
+			orb.MultiPolygon{{{{2, 2}, {3, 2}, {3, 3}, {2, 2}}}}),
+		geometryRelationRow(t, 4, map[string]string{"type": "multipolygon", "place": "village", "name": "Four"},
+			orb.MultiPolygon{{{{4, 4}, {5, 4}, {5, 5}, {4, 4}}}}),
+	}
+	localizationRows := []string{
+		localizationRelationRow(t, 1, map[string]string{"type": "associatedStreet", "name": "One", "name:ru": "Один"}),
+		localizationRelationRow(t, 3, map[string]string{"type": "route", "name": "Three", "name:ru": "Три"}),
+	}
+
+	srv, _ := serveRelations(t, func(kind string, page int, sql string) []string {
+		if page > 1 {
+			return nil
+		}
+		switch kind {
+		case "geometry":
+			return geometryRows
+		case "localization":
+			return localizationRows
+		default:
+			t.Errorf("unexpected %s query", kind)
+			return nil
+		}
+	})
+
+	repo, _ := newRelationRepository(t, srv.URL, func(c *Config) { c.Locale = "ru" })
+	rels := collectRelations(t, repo)
+	if got, want := relationIDs(rels), []osm.RelationID{1, 2, 3, 4}; !slices.Equal(got, want) {
+		t.Fatalf("relation ids = %v, want merged ascending order %v", got, want)
+	}
+	for _, id := range []osm.RelationID{1, 3} {
+		rel := rels[slices.Index(relationIDs(rels), id)]
+		if _, ok := repo.RelationPolygon(rel); ok {
+			t.Errorf("localization relation %d unexpectedly has a polygon", id)
+		}
+	}
+	for _, id := range []osm.RelationID{2, 4} {
+		rel := rels[slices.Index(relationIDs(rels), id)]
+		if _, ok := repo.RelationPolygon(rel); !ok {
+			t.Errorf("geometry relation %d has no stored polygon", id)
+		}
+	}
+}
+
+func TestIterRelationsDuplicateID(t *testing.T) {
+	poly := testRelationPolygon()
+	srv, _ := serveRelations(t, func(kind string, page int, sql string) []string {
+		if page > 1 {
+			return nil
+		}
+		switch kind {
+		case "geometry":
+			return []string{geometryRelationRow(t, 7, map[string]string{
+				"type": "boundary", "admin_level": "2", "name": "Country",
+			}, poly)}
+		case "localization":
+			return []string{localizationRelationRow(t, 7, map[string]string{
+				"type": "route", "name": "Route", "name:ru": "Маршрут",
+			})}
+		default:
+			t.Errorf("unexpected %s query", kind)
+			return nil
+		}
+	})
+
+	repo, _ := newRelationRepository(t, srv.URL, func(c *Config) { c.Locale = "ru" })
+	rels := collectRelations(t, repo)
+	if len(rels) != 1 {
+		t.Fatalf("got %d relations, want the duplicate id yielded once", len(rels))
+	}
+	if rels[0].ID != 7 {
+		t.Errorf("relation id = %d, want 7", rels[0].ID)
+	}
+	if got, want := rels[0].Tags.Find("type"), "boundary"; got != want {
+		t.Errorf("type = %q, want the geometry variant %q", got, want)
+	}
+	stored, ok := repo.RelationPolygon(rels[0])
+	if !ok || !stored.Equal(poly) {
+		t.Errorf("RelationPolygon = %v, %v; want the geometry polygon", stored, ok)
+	}
+}
+
+func TestIterRelationsPagination(t *testing.T) {
+	geometryPage1 := []string{
+		geometryRelationRow(t, 1, map[string]string{"type": "multipolygon", "place": "city", "name": "One"},
+			orb.MultiPolygon{{{{1, 1}, {2, 1}, {2, 2}, {1, 1}}}}),
+		geometryRelationRow(t, 2, map[string]string{"type": "multipolygon", "place": "city", "name": "Two"},
+			orb.MultiPolygon{{{{2, 2}, {3, 2}, {3, 3}, {2, 2}}}}),
+	}
+	geometryPage2 := []string{
+		geometryRelationRow(t, 4, map[string]string{"type": "multipolygon", "place": "city", "name": "Four"},
+			orb.MultiPolygon{{{{4, 4}, {5, 4}, {5, 5}, {4, 4}}}}),
+	}
+	localizationPage1 := []string{
+		localizationRelationRow(t, 5, map[string]string{"type": "associatedStreet", "name": "Five", "name:ru": "Пять"}),
+		localizationRelationRow(t, 6, map[string]string{"type": "associatedStreet", "name": "Six", "name:ru": "Шесть"}),
+	}
+	localizationPage2 := []string{
+		localizationRelationRow(t, 8, map[string]string{"type": "associatedStreet", "name": "Eight", "name:ru": "Восемь"}),
+	}
+
+	srv, queries := serveRelations(t, func(kind string, page int, sql string) []string {
+		switch kind {
+		case "geometry":
+			switch page {
+			case 1:
+				return geometryPage1
+			case 2:
+				return geometryPage2
+			default:
+				t.Errorf("unexpected geometry page %d", page)
+				return nil
+			}
+		case "localization":
+			switch page {
+			case 1:
+				return localizationPage1
+			case 2:
+				return localizationPage2
+			default:
+				t.Errorf("unexpected localization page %d", page)
+				return nil
+			}
+		default:
+			t.Errorf("unexpected %s query", kind)
+			return nil
+		}
+	})
+
+	repo, _ := newRelationRepository(t, srv.URL, func(c *Config) {
+		c.PageSize = 2
+		c.Locale = "ru"
+	})
+	rels := collectRelations(t, repo)
+	if got, want := relationIDs(rels), []osm.RelationID{1, 2, 4, 5, 6, 8}; !slices.Equal(got, want) {
+		t.Fatalf("relation ids = %v, want %v", got, want)
+	}
+
+	geometryQueries := queries.queries("geometry")
+	if len(geometryQueries) != 2 {
+		t.Fatalf("got %d geometry queries, want 2", len(geometryQueries))
+	}
+	if !strings.Contains(geometryQueries[0], "p.osm_id > 0") {
+		t.Errorf("first geometry query has no initial keyset:\n%s", geometryQueries[0])
+	}
+	if !strings.Contains(geometryQueries[1], "p.osm_id > 2") {
+		t.Errorf("second geometry query does not continue after page 1:\n%s", geometryQueries[1])
+	}
+	if !strings.Contains(geometryQueries[1], "LIMIT 2") {
+		t.Errorf("second geometry query has no page limit:\n%s", geometryQueries[1])
+	}
+
+	localizationQueries := queries.queries("localization")
+	if len(localizationQueries) != 2 {
+		t.Fatalf("got %d localization queries, want 2", len(localizationQueries))
+	}
+	if !strings.Contains(localizationQueries[0], "id > 0") {
+		t.Errorf("first localization query has no initial keyset:\n%s", localizationQueries[0])
+	}
+	if !strings.Contains(localizationQueries[1], "id > 6") {
+		t.Errorf("second localization query does not continue after page 1:\n%s", localizationQueries[1])
+	}
+	if !strings.Contains(localizationQueries[1], "LIMIT 2") {
+		t.Errorf("second localization query has no page limit:\n%s", localizationQueries[1])
+	}
+}
+
+func TestIterRelationsWithoutLocale(t *testing.T) {
+	srv, queries := serveRelations(t, func(kind string, page int, sql string) []string {
+		switch kind {
+		case "geometry":
+			if page > 1 {
+				return nil
+			}
+			return []string{geometryRelationRow(t, 1, map[string]string{
+				"type": "multipolygon", "landuse": "quarry", "name": "Quarry",
+			}, testRelationPolygon())}
+		case "localization":
+			t.Error("localization query issued with an empty Locale")
+			return nil
+		default:
+			t.Errorf("unexpected %s query", kind)
+			return nil
+		}
+	})
+
+	repo, _ := newRelationRepository(t, srv.URL, nil)
+	rels := collectRelations(t, repo)
+	if got, want := relationIDs(rels), []osm.RelationID{1}; !slices.Equal(got, want) {
+		t.Fatalf("relation ids = %v, want %v", got, want)
+	}
+	if got := len(queries.queries("localization")); got != 0 {
+		t.Errorf("got %d localization queries with an empty Locale, want 0", got)
+	}
+	if got := len(queries.queries("geometry")); got != 1 {
+		t.Errorf("got %d geometry queries, want 1", got)
+	}
+}
+
+func TestConfigLocaleValidation(t *testing.T) {
+	for _, locale := range []string{"ru", "be", "zh-Hans", "sr-Latn", "en_US", "x-1"} {
+		repo, err := New(Config{BBox: testBBox(), Locale: locale})
+		if err != nil {
+			t.Errorf("New(Locale=%q): %v", locale, err)
+			continue
+		}
+		if repo.locale != locale {
+			t.Errorf("repo.locale = %q, want %q", repo.locale, locale)
+		}
+		_ = repo.Close()
+	}
+
+	for _, locale := range []string{
+		"ru ru",
+		"name:ru",
+		"ru:name",
+		"ru'; DROP TABLE planet_osm_rels; --",
+		"ru\n",
+		"ru/..",
+		"ru,be",
+		"über",
+		"*",
+	} {
+		if _, err := New(Config{BBox: testBBox(), Locale: locale}); err == nil {
+			t.Errorf("New(Locale=%q) succeeded, want a validation error", locale)
+		}
+	}
+}
+
+func TestIterRelationsSkipsUnusableGeometry(t *testing.T) {
+	goodPoly := testRelationPolygon()
+	rows := []string{
+		relationRowJSON(t, 1, map[string]string{"type": "multipolygon", "place": "city"},
+			map[string]any{"geom": "%%% not base64 %%%"}),
+		relationRowJSON(t, 2, map[string]string{"type": "multipolygon", "place": "city"},
+			map[string]any{"geom": base64.StdEncoding.EncodeToString([]byte("not wkb at all"))}),
+		geometryRelationRow(t, 3, map[string]string{"type": "multipolygon", "place": "city"},
+			orb.LineString{{1, 1}, {2, 2}}),
+		geometryRelationRow(t, 4, map[string]string{"type": "multipolygon", "place": "city"},
+			orb.MultiPolygon{}),
+		geometryRelationRow(t, 5, map[string]string{"type": "multipolygon", "place": "city"},
+			orb.Polygon{}),
+		relationRowJSON(t, 6, map[string]string{"type": "multipolygon", "place": "city"},
+			map[string]any{"geom": nil}),
+		geometryRelationRow(t, 7, map[string]string{"type": "multipolygon", "place": "city", "name": "Good"}, goodPoly),
+	}
+
+	srv, _ := serveRelations(t, func(kind string, page int, sql string) []string {
+		if kind != "geometry" {
+			t.Errorf("unexpected %s query", kind)
+			return nil
+		}
+		if page > 1 {
+			return nil
+		}
+		return rows
+	})
+
+	repo, logs := newRelationRepository(t, srv.URL, nil)
+	rels := collectRelations(t, repo)
+	if got, want := relationIDs(rels), []osm.RelationID{7}; !slices.Equal(got, want) {
+		t.Fatalf("relation ids = %v, want %v (unusable relations must be skipped, not abort)", got, want)
+	}
+	if _, ok := repo.RelationPolygon(rels[0]); !ok {
+		t.Error("the good relation has no stored polygon")
+	}
+
+	logText := logs.String()
+	for _, id := range []string{"id=1", "id=2", "id=3", "id=4", "id=5", "id=6"} {
+		if !strings.Contains(logText, id) {
+			t.Errorf("missing warning for relation %s:\n%s", id, logText)
+		}
+	}
+	if !strings.Contains(logText, "skipping relation") {
+		t.Errorf("warnings do not say the relation was skipped:\n%s", logText)
+	}
+}
+
+func TestIterRelationsEmptyResult(t *testing.T) {
+	srv, queries := serveRelations(t, func(kind string, page int, sql string) []string {
+		return nil
+	})
+
+	repo, _ := newRelationRepository(t, srv.URL, func(c *Config) { c.Locale = "ru" })
+	rels := collectRelations(t, repo)
+	if len(rels) != 0 {
+		t.Fatalf("got %d relations, want none", len(rels))
+	}
+	if _, ok := repo.RelationPolygon(&osm.Relation{ID: 1}); ok {
+		t.Error("RelationPolygon returned a polygon after an empty iteration")
+	}
+	if got := len(queries.queries("geometry")); got != 1 {
+		t.Errorf("got %d geometry queries, want 1", got)
+	}
+	if got := len(queries.queries("localization")); got != 1 {
+		t.Errorf("got %d localization queries, want 1", got)
+	}
+}
+
+func TestIterRelationsResetsPolygons(t *testing.T) {
+	poly := testRelationPolygon()
+	row := geometryRelationRow(t, 1, map[string]string{
+		"type": "multipolygon", "place": "city", "name": "One",
+	}, poly)
+
+	var mu sync.Mutex
+	geometryRequests := 0
+	srv, _ := serveRelations(t, func(kind string, page int, sql string) []string {
+		if kind != "geometry" {
+			t.Errorf("unexpected %s query", kind)
+			return nil
+		}
+		mu.Lock()
+		geometryRequests++
+		n := geometryRequests
+		mu.Unlock()
+		if n == 1 && page == 1 {
+			return []string{row}
+		}
+		return nil
+	})
+
+	repo, _ := newRelationRepository(t, srv.URL, nil)
+	first := collectRelations(t, repo)
+	if len(first) != 1 {
+		t.Fatalf("got %d relations in the first iteration, want 1", len(first))
+	}
+	if _, ok := repo.RelationPolygon(first[0]); !ok {
+		t.Error("the polygon was dropped when the iterator ended")
+	}
+
+	second := collectRelations(t, repo)
+	if len(second) != 0 {
+		t.Fatalf("got %d relations in the second iteration, want none", len(second))
+	}
+	if _, ok := repo.RelationPolygon(first[0]); ok {
+		t.Error("the polygon map was not reset at the start of the next IterRelations call")
+	}
+}
+
+func TestIterRelationsQueryErrorIsFatal(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = capturePost(t, r)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("syntax error at or near SELECT"))
+	}))
+	t.Cleanup(srv.Close)
+
+	repo, _ := newRelationRepository(t, srv.URL, func(c *Config) { c.MaxRetries = 1 })
+	var (
+		rels   []*osm.Relation
+		gotErr error
+	)
+	for rel, err := range repo.IterRelations() {
+		if err != nil {
+			gotErr = err
+			break
+		}
+		rels = append(rels, rel)
+	}
+	if len(rels) != 0 {
+		t.Errorf("got %d relations before the error, want none", len(rels))
+	}
+	if gotErr == nil {
+		t.Fatal("expected the query error to be yielded")
+	}
+	if !strings.Contains(gotErr.Error(), "400") || !strings.Contains(gotErr.Error(), "syntax error") {
+		t.Errorf("error = %v, want the HTTP status and response body", gotErr)
+	}
+}

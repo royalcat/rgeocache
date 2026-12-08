@@ -4,7 +4,10 @@
 // IterNodes and GetNode read postpass_point. IterWays merges postpass_line and
 // postpass_polygon, and GetWay looks a way up in both tables, so every way
 // carries the generator's exact OSM node ids and coordinates. IterRelations
-// still reports osmrepo.ErrUnsupported until its phase lands.
+// reads the geometry relations the generator consumes from postpass_polygon
+// and records each polygon for RelationPolygon; when Config.Locale is set it
+// also reads name-translation relations from planet_osm_rels, so relation
+// geometry never has to be assembled from member ways.
 //
 // Every response carries a replication timestamp in postpass_properties. A
 // single Repository remembers the first non-empty timestamp and rejects later
@@ -17,7 +20,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"iter"
 	"log/slog"
 	"math"
 	"net/http"
@@ -28,7 +30,6 @@ import (
 	"time"
 
 	"github.com/paulmach/orb"
-	"github.com/paulmach/osm"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
@@ -66,8 +67,13 @@ type Config struct {
 	// RetryDelay is the wait between attempts when the server sends no
 	// Retry-After header. Zero selects DefaultRetryDelay.
 	RetryDelay time.Duration
-	// Logger receives per-object warnings about malformed or unusable ways.
-	// Nil selects slog.Default().
+	// Locale is the OSM locale key used to fetch name-translation relations,
+	// for example "ru", "be", "zh-Hans" or "sr-Latn". Empty disables the
+	// localization stream, matching the generator: it only consults the
+	// localization cache when its preferred localization is non-empty.
+	Locale string
+	// Logger receives per-object warnings about malformed or unusable ways
+	// and relations. Nil selects slog.Default().
 	Logger *slog.Logger
 }
 
@@ -80,18 +86,26 @@ type Repository struct {
 	userAgent  string
 	maxRetries int
 	retryDelay time.Duration
+	locale     string
 	logger     *slog.Logger
 	client     *http.Client
 
 	mu        sync.Mutex
 	timestamp string // first non-empty replication timestamp seen
+
+	// polys holds the geometry of the relations yielded by the current
+	// IterRelations call. Workers resolve it through RelationPolygon, possibly
+	// while the iterator's coroutine is still fetching pages.
+	polysMu sync.RWMutex
+	polys   map[int64]orb.MultiPolygon
 }
 
 var (
-	_ osmrepo.Source         = (*Repository)(nil)
-	_ osmrepo.WaySource      = (*Repository)(nil)
-	_ osmrepo.NodeSource     = (*Repository)(nil)
-	_ osmrepo.MetadataSource = (*Repository)(nil)
+	_ osmrepo.Source                = (*Repository)(nil)
+	_ osmrepo.WaySource             = (*Repository)(nil)
+	_ osmrepo.NodeSource            = (*Repository)(nil)
+	_ osmrepo.RelationPolygonSource = (*Repository)(nil)
+	_ osmrepo.MetadataSource        = (*Repository)(nil)
 )
 
 // response is the Postpass answer envelope returned with options[geojson]=false.
@@ -109,6 +123,9 @@ func New(cfg Config) (*Repository, error) {
 	if err := validateBBox(cfg.BBox); err != nil {
 		return nil, err
 	}
+	if cfg.Locale != "" && !localePattern.MatchString(cfg.Locale) {
+		return nil, fmt.Errorf("postpass: locale %q is not a safe OSM locale key (want %s)", cfg.Locale, localePattern)
+	}
 
 	r := &Repository{
 		url:        cfg.URL,
@@ -118,6 +135,7 @@ func New(cfg Config) (*Repository, error) {
 		userAgent:  cfg.UserAgent,
 		maxRetries: cfg.MaxRetries,
 		retryDelay: cfg.RetryDelay,
+		locale:     cfg.Locale,
 		logger:     cfg.Logger,
 	}
 	if r.url == "" {
@@ -177,13 +195,6 @@ func validateBBox(b orb.Bound) error {
 		return fmt.Errorf("postpass: bbox min lat %v must be less than max lat %v", b.Min.Y(), b.Max.Y())
 	}
 	return nil
-}
-
-// IterRelations is not implemented yet; relations land in a later phase.
-func (r *Repository) IterRelations() iter.Seq2[*osm.Relation, error] {
-	return func(yield func(*osm.Relation, error) bool) {
-		yield(nil, osmrepo.ErrUnsupported)
-	}
 }
 
 // CountNodes always returns 0; Postpass does not expose a cheap count and the
