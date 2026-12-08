@@ -3,6 +3,7 @@ package postpass
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/paulmach/orb"
 	"github.com/paulmach/osm"
+	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
 // relationQueryLog records the SQL of every relation request, grouped by query
@@ -116,22 +118,22 @@ func localizationRelationRow(t *testing.T, id int64, tags map[string]string) str
 	return relationRowJSON(t, id, tags, nil)
 }
 
-func relationIDs(rels []*osm.Relation) []osm.RelationID {
+func relationIDs(rels []osmrepo.Relation) []osm.RelationID {
 	ids := make([]osm.RelationID, len(rels))
 	for i, rel := range rels {
-		ids[i] = rel.ID
+		ids[i] = rel.Object.ID
 	}
 	return ids
 }
 
-func collectRelations(t *testing.T, repo *Repository) []*osm.Relation {
+func collectRelations(t *testing.T, repo *Repository) []osmrepo.Relation {
 	t.Helper()
-	var rels []*osm.Relation
+	var rels []osmrepo.Relation
 	for rel, err := range repo.IterRelations() {
 		if err != nil {
 			t.Fatalf("IterRelations: %v", err)
 		}
-		if rel == nil {
+		if rel.Object == nil {
 			t.Fatal("IterRelations yielded a nil relation without an error")
 		}
 		rels = append(rels, rel)
@@ -181,45 +183,51 @@ func TestIterRelationsGeometryAndLocalization(t *testing.T) {
 	}
 
 	localized := rels[0]
-	if got, want := localized.Tags.Find("type"), "associatedStreet"; got != want {
+	if got, want := localized.Object.Tags.Find("type"), "associatedStreet"; got != want {
 		t.Errorf("localization type = %q, want %q", got, want)
 	}
-	if !localized.Visible {
+	if !localized.Kinds.Has(osmrepo.RelationTranslation) {
+		t.Errorf("localization kinds = %b, want RelationTranslation", localized.Kinds)
+	}
+	if !localized.Object.Visible {
 		t.Error("localization relation is not visible")
 	}
-	if _, ok := repo.RelationPolygon(localized); ok {
-		t.Error("RelationPolygon returned a polygon for a localization relation")
+	if _, err := repo.RelationPolygon(localized.Object); !errors.Is(err, osmrepo.ErrNotFound) {
+		t.Errorf("RelationPolygon(localization) error = %v, want osmrepo.ErrNotFound", err)
 	}
 
 	geometry := rels[1]
-	if geometry.ID != 2 {
-		t.Errorf("geometry relation id = %d, want 2", geometry.ID)
+	if geometry.Object.ID != 2 {
+		t.Errorf("geometry relation id = %d, want 2", geometry.Object.ID)
 	}
-	if !geometry.Visible {
+	if !geometry.Kinds.Has(osmrepo.RelationZone) {
+		t.Errorf("geometry kinds = %b, want RelationZone", geometry.Kinds)
+	}
+	if !geometry.Object.Visible {
 		t.Error("geometry relation is not visible")
 	}
-	if got, want := geometry.Tags.Find("type"), "multipolygon"; got != want {
+	if got, want := geometry.Object.Tags.Find("type"), "multipolygon"; got != want {
 		t.Errorf("restored type = %q, want %q", got, want)
 	}
-	if got, want := geometry.Tags.Find("admin_level"), "4"; got != want {
+	if got, want := geometry.Object.Tags.Find("admin_level"), "4"; got != want {
 		t.Errorf("admin_level = %q, want %q", got, want)
 	}
-	if got, want := geometry.Tags.Find("name"), "Test Region"; got != want {
+	if got, want := geometry.Object.Tags.Find("name"), "Test Region"; got != want {
 		t.Errorf("name = %q, want %q", got, want)
 	}
-	stored, ok := repo.RelationPolygon(geometry)
-	if !ok {
-		t.Fatal("RelationPolygon returned false for a geometry relation")
+	stored, err := repo.RelationPolygon(geometry.Object)
+	if err != nil {
+		t.Fatalf("RelationPolygon: %v", err)
 	}
 	if !stored.Equal(poly) {
 		t.Errorf("RelationPolygon = %v, want %v", stored, poly)
 	}
 
-	if _, ok := repo.RelationPolygon(&osm.Relation{ID: 999}); ok {
-		t.Error("RelationPolygon returned a polygon for an unknown relation")
+	if _, err := repo.RelationPolygon(&osm.Relation{ID: 999}); !errors.Is(err, osmrepo.ErrNotFound) {
+		t.Errorf("RelationPolygon(unknown) error = %v, want osmrepo.ErrNotFound", err)
 	}
-	if _, ok := repo.RelationPolygon(nil); ok {
-		t.Error("RelationPolygon returned a polygon for a nil relation")
+	if _, err := repo.RelationPolygon(nil); !errors.Is(err, osmrepo.ErrNotFound) {
+		t.Errorf("RelationPolygon(nil) error = %v, want osmrepo.ErrNotFound", err)
 	}
 
 	geometryQueries := queries.queries("geometry")
@@ -309,16 +317,16 @@ func TestIterRelationsRestoresMissingTypeTag(t *testing.T) {
 
 	for i, wantType := range []string{"multipolygon", "boundary"} {
 		rel := rels[i]
-		if got := rel.Tags.Find("type"); got != wantType {
-			t.Errorf("relation %d type = %q, want %q", rel.ID, got, wantType)
+		if got := rel.Object.Tags.Find("type"); got != wantType {
+			t.Errorf("relation %d type = %q, want %q", rel.Object.ID, got, wantType)
 		}
-		stored, ok := repo.RelationPolygon(rel)
-		if !ok {
-			t.Errorf("relation %d has no stored polygon", rel.ID)
+		stored, err := repo.RelationPolygon(rel.Object)
+		if err != nil {
+			t.Errorf("relation %d: %v", rel.Object.ID, err)
 			continue
 		}
 		if !stored.Equal(poly) {
-			t.Errorf("relation %d polygon = %v, want %v", rel.ID, stored, poly)
+			t.Errorf("relation %d polygon = %v, want %v", rel.Object.ID, stored, poly)
 		}
 	}
 }
@@ -378,12 +386,12 @@ func TestIterRelationsAreaAndBuildingRelations(t *testing.T) {
 		t.Fatalf("got %d relations, want %d", len(rels), len(cases))
 	}
 	for i, tc := range cases {
-		if rels[i].ID != osm.RelationID(tc.id) {
-			t.Errorf("relation %d id = %d, want %d", i, rels[i].ID, tc.id)
+		if rels[i].Object.ID != osm.RelationID(tc.id) {
+			t.Errorf("relation %d id = %d, want %d", i, rels[i].Object.ID, tc.id)
 		}
-		stored, ok := repo.RelationPolygon(rels[i])
-		if !ok {
-			t.Errorf("relation %d has no stored polygon", tc.id)
+		stored, err := repo.RelationPolygon(rels[i].Object)
+		if err != nil {
+			t.Errorf("relation %d: %v", tc.id, err)
 			continue
 		}
 		if !stored.Equal(tc.poly) {
@@ -436,13 +444,13 @@ func TestIterRelationsClipsAreaGeometry(t *testing.T) {
 	}
 
 	for i, want := range []orb.MultiPolygon{clipped, clipped, full} {
-		stored, ok := repo.RelationPolygon(rels[i])
-		if !ok {
-			t.Errorf("relation %d has no stored polygon", rels[i].ID)
+		stored, err := repo.RelationPolygon(rels[i].Object)
+		if err != nil {
+			t.Errorf("relation %d: %v", rels[i].Object.ID, err)
 			continue
 		}
 		if !stored.Equal(want) {
-			t.Errorf("relation %d polygon = %v, want %v", rels[i].ID, stored, want)
+			t.Errorf("relation %d polygon = %v, want %v", rels[i].Object.ID, stored, want)
 		}
 	}
 
@@ -485,14 +493,20 @@ func TestIterRelationsMergeOrder(t *testing.T) {
 	}
 	for _, id := range []osm.RelationID{1, 3} {
 		rel := rels[slices.Index(relationIDs(rels), id)]
-		if _, ok := repo.RelationPolygon(rel); ok {
-			t.Errorf("localization relation %d unexpectedly has a polygon", id)
+		if !rel.Kinds.Has(osmrepo.RelationTranslation) {
+			t.Errorf("relation %d kinds = %b, want RelationTranslation", id, rel.Kinds)
+		}
+		if _, err := repo.RelationPolygon(rel.Object); !errors.Is(err, osmrepo.ErrNotFound) {
+			t.Errorf("localization relation %d polygon error = %v, want osmrepo.ErrNotFound", id, err)
 		}
 	}
 	for _, id := range []osm.RelationID{2, 4} {
 		rel := rels[slices.Index(relationIDs(rels), id)]
-		if _, ok := repo.RelationPolygon(rel); !ok {
-			t.Errorf("geometry relation %d has no stored polygon", id)
+		if !rel.Kinds.Has(osmrepo.RelationZone) {
+			t.Errorf("relation %d kinds = %b, want RelationZone", id, rel.Kinds)
+		}
+		if _, err := repo.RelationPolygon(rel.Object); err != nil {
+			t.Errorf("geometry relation %d has no stored polygon: %v", id, err)
 		}
 	}
 }
@@ -523,15 +537,15 @@ func TestIterRelationsDuplicateID(t *testing.T) {
 	if len(rels) != 1 {
 		t.Fatalf("got %d relations, want the duplicate id yielded once", len(rels))
 	}
-	if rels[0].ID != 7 {
-		t.Errorf("relation id = %d, want 7", rels[0].ID)
+	if rels[0].Object.ID != 7 {
+		t.Errorf("relation id = %d, want 7", rels[0].Object.ID)
 	}
-	if got, want := rels[0].Tags.Find("type"), "boundary"; got != want {
+	if got, want := rels[0].Object.Tags.Find("type"), "boundary"; got != want {
 		t.Errorf("type = %q, want the geometry variant %q", got, want)
 	}
-	stored, ok := repo.RelationPolygon(rels[0])
-	if !ok || !stored.Equal(poly) {
-		t.Errorf("RelationPolygon = %v, %v; want the geometry polygon", stored, ok)
+	stored, err := repo.RelationPolygon(rels[0].Object)
+	if err != nil || !stored.Equal(poly) {
+		t.Errorf("RelationPolygon = %v, %v; want the geometry polygon", stored, err)
 	}
 }
 
@@ -716,8 +730,8 @@ func TestIterRelationsSkipsUnusableGeometry(t *testing.T) {
 	if got, want := relationIDs(rels), []osm.RelationID{7}; !slices.Equal(got, want) {
 		t.Fatalf("relation ids = %v, want %v (unusable relations must be skipped, not abort)", got, want)
 	}
-	if _, ok := repo.RelationPolygon(rels[0]); !ok {
-		t.Error("the good relation has no stored polygon")
+	if _, err := repo.RelationPolygon(rels[0].Object); err != nil {
+		t.Errorf("the good relation has no stored polygon: %v", err)
 	}
 
 	logText := logs.String()
@@ -741,8 +755,8 @@ func TestIterRelationsEmptyResult(t *testing.T) {
 	if len(rels) != 0 {
 		t.Fatalf("got %d relations, want none", len(rels))
 	}
-	if _, ok := repo.RelationPolygon(&osm.Relation{ID: 1}); ok {
-		t.Error("RelationPolygon returned a polygon after an empty iteration")
+	if _, err := repo.RelationPolygon(&osm.Relation{ID: 1}); !errors.Is(err, osmrepo.ErrNotFound) {
+		t.Errorf("RelationPolygon error = %v, want osmrepo.ErrNotFound", err)
 	}
 	if got := len(queries.queries("geometry")); got != 1 {
 		t.Errorf("got %d geometry queries, want 1", got)
@@ -780,16 +794,16 @@ func TestIterRelationsResetsPolygons(t *testing.T) {
 	if len(first) != 1 {
 		t.Fatalf("got %d relations in the first iteration, want 1", len(first))
 	}
-	if _, ok := repo.RelationPolygon(first[0]); !ok {
-		t.Error("the polygon was dropped when the iterator ended")
+	if _, err := repo.RelationPolygon(first[0].Object); err != nil {
+		t.Errorf("the polygon was dropped when the iterator ended: %v", err)
 	}
 
 	second := collectRelations(t, repo)
 	if len(second) != 0 {
 		t.Fatalf("got %d relations in the second iteration, want none", len(second))
 	}
-	if _, ok := repo.RelationPolygon(first[0]); ok {
-		t.Error("the polygon map was not reset at the start of the next IterRelations call")
+	if _, err := repo.RelationPolygon(first[0].Object); !errors.Is(err, osmrepo.ErrNotFound) {
+		t.Errorf("polygon map error = %v, want osmrepo.ErrNotFound", err)
 	}
 }
 
@@ -803,7 +817,7 @@ func TestIterRelationsQueryErrorIsFatal(t *testing.T) {
 
 	repo, _ := newRelationRepository(t, srv.URL, func(c *Config) { c.MaxRetries = 1 })
 	var (
-		rels   []*osm.Relation
+		rels   []osmrepo.Relation
 		gotErr error
 	)
 	for rel, err := range repo.IterRelations() {

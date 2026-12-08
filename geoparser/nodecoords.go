@@ -30,9 +30,9 @@ func getNodeScratch() *nodeScratch  { return nodeScratchPool.Get().(*nodeScratch
 func putNodeScratch(s *nodeScratch) { nodeScratchPool.Put(s) }
 
 // resolveNodes returns the location of every node of a way, in order. Nodes
-// that carry their own coordinates (PBFs with locations on ways) are used as
-// they are; the rest are looked up in the node database in one batch, which
-// lets the database serve consecutive nodes from the same decoded block.
+// that carry their own coordinates (Postpass ways) are used as they are; the
+// rest are looked up in the repository in one batch, which lets the source
+// serve consecutive nodes from the same decoded block.
 //
 // The result aliases s and is valid until s is reused or returned to the pool.
 func (f *GeoGen) resolveNodes(nodes osm.WayNodes, s *nodeScratch) []resolvedNode {
@@ -50,38 +50,20 @@ func (f *GeoGen) resolveNodes(nodes osm.WayNodes, s *nodeScratch) []resolvedNode
 	}
 
 	if len(ids) > 0 {
-		if resolver, ok := f.repo.(osmrepo.NodeCoordSource); ok {
-			s.coords = slices.Grow(s.coords[:0], len(ids))[:len(ids)]
-			err := resolver.GetNodeCoords(ids, s.coords)
-			for j, c := range s.coords {
-				switch {
-				case !c.Found:
-					cause := osmrepo.ErrNotFound
-					if err != nil {
-						cause = err
-					}
-					f.log.Error("failed to get node", "id", ids[j], "error", cause.Error())
-				case c.Lat == 0 && c.Lon == 0:
-					f.log.Error("node has no coordinates", "id", ids[j])
-				default:
-					out[idx[j]] = resolvedNode{lon: c.Lon, lat: c.Lat, ok: true}
+		s.coords = slices.Grow(s.coords[:0], len(ids))[:len(ids)]
+		err := f.repo.NodeCoords(ids, s.coords)
+		for j, c := range s.coords {
+			switch {
+			case !c.Found:
+				cause := osmrepo.ErrNotFound
+				if err != nil {
+					cause = err
 				}
-			}
-		} else if getter, ok := f.repo.(osmrepo.NodeSource); ok {
-			for j, id := range ids {
-				p, err := getter.GetNode(id)
-				switch {
-				case err != nil:
-					f.log.Error("failed to get node", "id", id, "error", err.Error())
-				case p.Lat == 0 && p.Lon == 0:
-					f.log.Error("node has no coordinates", "id", id)
-				default:
-					out[idx[j]] = resolvedNode{lon: p.Lon, lat: p.Lat, ok: true}
-				}
-			}
-		} else {
-			for _, id := range ids {
-				f.log.Error("failed to get node", "id", id, "error", osmrepo.ErrUnsupported.Error())
+				f.log.Error("failed to get node", "id", ids[j], "error", cause.Error())
+			case c.Lat == 0 && c.Lon == 0:
+				f.log.Error("node has no coordinates", "id", ids[j])
+			default:
+				out[idx[j]] = resolvedNode{lon: c.Lon, lat: c.Lat, ok: true}
 			}
 		}
 	}

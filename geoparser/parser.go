@@ -4,37 +4,18 @@ import (
 	"log/slog"
 	"math"
 	"math/rand"
-	"strings"
 	"unique"
 
 	"github.com/fogleman/poissondisc"
 	cachemodel "github.com/royalcat/rgeocache/cachesaver/model"
 	"github.com/royalcat/rgeocache/geomodel"
+	"github.com/royalcat/rgeocache/internal/osmrepo"
 
 	"github.com/paulmach/orb"
 	"github.com/paulmach/orb/planar"
 	"github.com/paulmach/orb/simplify"
 	"github.com/paulmach/osm"
 )
-
-// parseObject turns one OSM object into its output batches. It is a pure
-// function of the object and the (read-only) border indexes: it never touches
-// shared mutable state, so it is safe to run concurrently and the caller can
-// emit the results in input order. Duplicate way/relation ids are filtered by
-// the caller, in input order, before the object is dispatched.
-func (f *GeoGen) parseObject(o osm.Object, claimSeq uint32) []parseItem {
-	switch obj := o.(type) {
-	case *osm.Node:
-		if point, ok := f.parseNode(obj); ok {
-			return []parseItem{{Points: []geoPoint{point}}}
-		}
-	case *osm.Way:
-		return itemsOf(f.parseWay(obj, claimSeq))
-	case *osm.Relation:
-		return f.parseRelation(obj)
-	}
-	return nil
-}
 
 // itemsOf wraps one batch, dropping it when it is empty.
 func itemsOf(item parseItem) []parseItem {
@@ -56,11 +37,6 @@ type parseItem struct {
 
 	// Region and Country carry a zone found in a boundary relation.
 	Region, Country *geomodel.Zone
-
-	// WayID is set on batches of ways pulled in through a route relation. Two
-	// relations can share a member way; the relation stage keeps only the first
-	// batch per way in input order.
-	WayID osm.WayID
 }
 
 func (i parseItem) empty() bool {
@@ -107,12 +83,8 @@ const (
 	weightAreaProtected  = 2
 )
 
-func isBuilding(tags osm.Tags) bool {
-	return tags.HasTag("addr:housenumber") && tags.HasTag("addr:street") && tags.HasTag("building")
-}
-
 func (f *GeoGen) parseNode(node *osm.Node) (geoPoint, bool) {
-	if isBuilding(node.Tags) {
+	if osmrepo.IsAddressBuilding(node.Tags) {
 		point := orb.Point{node.Lon, node.Lat}
 
 		return geoPoint{
@@ -130,12 +102,13 @@ func (f *GeoGen) parseNode(node *osm.Node) (geoPoint, bool) {
 	return geoPoint{}, false
 }
 
-func (f *GeoGen) parseWay(way *osm.Way, claimSeq uint32) parseItem {
-	if isBuilding(way.Tags) {
-		return parseItem{Points: f.parseWayBuilding(way)}
-	}
-	if _, ok := highwayClasses[way.Tags.Find("highway")]; ok {
-		return f.parseWayHighway(way, claimSeq)
+// parseWay turns one classified way into its output batch.
+func (f *GeoGen) parseWay(way osmrepo.Way, claimSeq uint32) parseItem {
+	switch way.Kind {
+	case osmrepo.WayBuilding:
+		return parseItem{Points: f.parseWayBuilding(way.Object)}
+	case osmrepo.WayRoad:
+		return f.parseWayHighway(way.Object, claimSeq)
 	}
 
 	return parseItem{}
@@ -315,39 +288,53 @@ func parseOneway(tags osm.Tags) uint8 {
 	return cachemodel.GraphOnewayBoth
 }
 
-func (f *GeoGen) parseRelation(rel *osm.Relation) []parseItem {
-	switch rel.Tags.Find("type") {
-	case "multipolygon", "boundary":
-		switch rel.Tags.Find("landuse") {
+// parseRelation applies the generator's relation precedence to a classified
+// relation: a fillable area wins over an addressable building, which wins over
+// a boundary zone. Translation-only relations are consumed by fillRelCache and
+// produce no points.
+//
+// The old generator also handled type=building relations with route=road and a
+// national network as road sources. That path never fired on real data (OSM
+// route relations are not tagged type=building) and is gone with the raw
+// streams.
+func (f *GeoGen) parseRelation(rel osmrepo.Relation) []parseItem {
+	obj := rel.Object
+
+	if rel.Kinds.Has(osmrepo.RelationArea) {
+		weight := uint8(weightAreaProtected)
+		switch obj.Tags.Find("landuse") {
 		case "quarry", "industrial":
-			return pointsOnly(f.parseRelationArea(rel, weightAreaIndustrial))
+			weight = weightAreaIndustrial
 		}
-		if rel.Tags.Find("boundary") == "protected_area" {
-			return pointsOnly(f.parseRelationArea(rel, weightAreaProtected))
-		}
-		if isBuilding(rel.Tags) {
-			return pointsOnly(f.parseRelationBuilding(rel))
-		}
-		if rel.Tags.Find("boundary") == "administrative" {
-			switch rel.Tags.Find("admin_level") {
-			case "4":
-				if zone := f.parseRelationRegion(rel); zone != nil {
-					return []parseItem{{Region: zone}}
-				}
-				return nil
-			case "2":
-				if zone := f.parseRelationCountry(rel); zone != nil {
-					return []parseItem{{Country: zone}}
-				}
-				return nil
-			}
-		}
-	case "building":
-		if rel.Tags.Find("route") == "road" && strings.Contains(rel.Tags.Find("network"), "national") {
-			return f.parseRelationHighway(rel)
-		}
+		return pointsOnly(f.parseRelationArea(obj, weight))
+	}
+	if rel.Kinds.Has(osmrepo.RelationBuilding) {
+		return pointsOnly(f.parseRelationBuilding(obj))
+	}
+	if rel.Kinds.Has(osmrepo.RelationZone) {
+		return f.parseRelationBoundary(obj)
 	}
 
+	return nil
+}
+
+// parseRelationBoundary turns a boundary=administrative relation into a region
+// or country zone. Places without that tag are border-tree-only (fillRelCache
+// indexes them) and produce no zone, matching the original generator.
+func (f *GeoGen) parseRelationBoundary(rel *osm.Relation) []parseItem {
+	if rel.Tags.Find("boundary") != "administrative" {
+		return nil
+	}
+	switch rel.Tags.Find("admin_level") {
+	case "4":
+		if zone := f.parseRelationRegion(rel); zone != nil {
+			return []parseItem{{Region: zone}}
+		}
+	case "2":
+		if zone := f.parseRelationCountry(rel); zone != nil {
+			return []parseItem{{Country: zone}}
+		}
+	}
 	return nil
 }
 
@@ -362,7 +349,7 @@ func (f *GeoGen) parseRelationBuilding(rel *osm.Relation) []geoPoint {
 	points := []geoPoint{}
 
 	if rel.Tags.Find("type") == "multipolygon" {
-		mpoly, err := f.relationPolygon(rel)
+		mpoly, err := f.repo.RelationPolygon(rel)
 		if err != nil {
 			slog.Error("Error building polygon", "error", err.Error())
 			return points
@@ -391,38 +378,6 @@ func (f *GeoGen) parseRelationBuilding(rel *osm.Relation) []geoPoint {
 	return points
 }
 
-func (f *GeoGen) parseRelationHighway(rel *osm.Relation) []parseItem {
-	var out []parseItem
-	for _, m := range rel.Members {
-		if m.Type != osm.TypeWay {
-			continue
-		}
-
-		way, err := f.getWay(osm.WayID(m.Ref))
-		if err != nil {
-			f.log.Error("Error getting way", "id", m.Ref, "error", err.Error())
-			continue
-		}
-
-		// Route-member ways are normally already parsed by the main way pass
-		// (which is complete before the relation pass starts, so this check is
-		// stable), making this a no-op. If one is missing from that pass there
-		// is no stable input-order claim for it; 0 keeps the canonicalization
-		// deterministic. The way is tagged so the relation stage drops it when
-		// an earlier relation already contributed it.
-		if f.parsedWays.Contains(int64(way.ID)) {
-			continue
-		}
-		item := f.parseWay(way, 0)
-		if item.empty() {
-			continue
-		}
-		item.WayID = way.ID
-		out = append(out, item)
-	}
-	return out
-}
-
 func (f *GeoGen) parseRelationArea(rel *osm.Relation, weight uint8) []geoPoint {
 	log := f.log.With("type", "relation", "id", rel.ID)
 
@@ -431,7 +386,7 @@ func (f *GeoGen) parseRelationArea(rel *osm.Relation, weight uint8) []geoPoint {
 		return []geoPoint{}
 	}
 
-	poly, err := f.relationPolygon(rel)
+	poly, err := f.repo.RelationPolygon(rel)
 	if err != nil {
 		log.Error("Error building polygon", "error", err.Error())
 		return []geoPoint{}
@@ -475,7 +430,7 @@ func (f *GeoGen) parseRelationZone(rel *osm.Relation, fn string) *geomodel.Zone 
 		return nil
 	}
 
-	poly, err := f.relationPolygon(rel)
+	poly, err := f.repo.RelationPolygon(rel)
 	if err != nil {
 		log.Error("Error building polygon", "error", err.Error())
 		return nil

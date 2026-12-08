@@ -24,7 +24,7 @@ import (
 )
 
 type GeoGen struct {
-	repo   osmrepo.Source
+	repo   osmrepo.Repository
 	config Config
 
 	placeIndex  *bordertree.BorderTree[string]
@@ -52,7 +52,7 @@ type GeoGen struct {
 	log *slog.Logger
 }
 
-func NewGeoGen(repo osmrepo.Source, config Config) (*GeoGen, error) {
+func NewGeoGen(repo osmrepo.Repository, config Config) (*GeoGen, error) {
 	return &GeoGen{
 		repo:   repo,
 		config: config,
@@ -232,14 +232,12 @@ func (f *GeoGen) ParseOSMData(outputs []ParseOutput) error {
 // cacheDateCreated resolves the cache creation timestamp: an explicitly
 // configured date wins, then the repository's own timestamp (for example the
 // Postpass replication state), then the current time.
-func cacheDateCreated(configured time.Time, repo osmrepo.Source) time.Time {
+func cacheDateCreated(configured time.Time, repo osmrepo.Repository) time.Time {
 	if !configured.IsZero() {
 		return configured
 	}
-	if source, ok := repo.(osmrepo.MetadataSource); ok {
-		if date := source.Metadata().DateCreated; !date.IsZero() {
-			return date
-		}
+	if date := repo.Metadata().DateCreated; !date.IsZero() {
+		return date
 	}
 	return time.Now()
 }

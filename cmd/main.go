@@ -418,7 +418,7 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 		log.Error("Error tuning gc", "error", err)
 	}
 
-	var repo osmrepo.Source
+	var repo osmrepo.Repository
 	if plan.Postpass != nil {
 		log.Info("Input source",
 			"source", "postpass",

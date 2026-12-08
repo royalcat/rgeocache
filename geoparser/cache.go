@@ -3,6 +3,7 @@ package geoparser
 import (
 	"github.com/paulmach/orb"
 	"github.com/paulmach/osm"
+	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
 // relCacheKind says which border index a cached relation belongs to.
@@ -38,11 +39,10 @@ func (f *GeoGen) localizationPair(tags osm.Tags) (official, localized string) {
 	return "", ""
 }
 
-func (f *GeoGen) cacheRel(rel *osm.Relation) relCacheResult {
+func (f *GeoGen) cacheRel(rel *osm.Relation, kinds osmrepo.RelationKinds) relCacheResult {
 	const regionAdminLevel = "4"
 
-	switch rel.Tags.Find("type") {
-	case "boundary", "multipolygon":
+	if kinds.Has(osmrepo.RelationZone) {
 		if rel.Tags.Find("admin_level") == regionAdminLevel {
 			return f.cacheRelBorder(rel, relCacheRegion)
 		}
@@ -50,7 +50,8 @@ func (f *GeoGen) cacheRel(rel *osm.Relation) relCacheResult {
 		case "city", "town", "village", "hamlet", "isolated_dwelling", "farm":
 			return f.cacheRelBorder(rel, relCachePlace)
 		}
-	case "associatedStreet", "route":
+	}
+	if kinds.Has(osmrepo.RelationTranslation) {
 		official, localized := f.localizationPair(rel.Tags)
 		return relCacheResult{locOfficial: official, locLocalized: localized}
 	}
@@ -69,7 +70,7 @@ func (f *GeoGen) cacheRelBorder(rel *osm.Relation, kind relCacheKind) relCacheRe
 		return relCacheResult{}
 	}
 
-	mpoly, err := f.relationPolygon(rel)
+	mpoly, err := f.repo.RelationPolygon(rel)
 	if err != nil {
 		log.Error("Error building polygon", "error", err.Error())
 		return relCacheResult{}

@@ -1,7 +1,6 @@
 package postpass
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -83,7 +82,7 @@ func nodeJSON(id int64, lon, lat float64, tags string) string {
 	return fmt.Sprintf(`{"id":%d,"lon":%v,"lat":%v,"tags":%s}`, id, lon, lat, tags)
 }
 
-func TestIterNodesPagination(t *testing.T) {
+func TestIterAddressNodesPagination(t *testing.T) {
 	var mu sync.Mutex
 	var requests []capturedRequest
 
@@ -114,9 +113,9 @@ func TestIterNodesPagination(t *testing.T) {
 	repo := newTestRepository(t, srv.URL, func(c *Config) { c.PageSize = 2 })
 
 	var nodes []*osm.Node
-	for node, err := range repo.IterNodes() {
+	for node, err := range repo.IterAddressNodes() {
 		if err != nil {
-			t.Fatalf("IterNodes: %v", err)
+			t.Fatalf("IterAddressNodes: %v", err)
 		}
 		nodes = append(nodes, node)
 	}
@@ -186,56 +185,6 @@ func TestIterNodesPagination(t *testing.T) {
 	}
 }
 
-func TestGetNode(t *testing.T) {
-	var mu sync.Mutex
-	var queries []string
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		req := capturePost(t, r)
-		mu.Lock()
-		queries = append(queries, req.data)
-		n := len(queries)
-		mu.Unlock()
-
-		if n == 1 {
-			writePostpass(t, w, testTimestamp,
-				nodeJSON(42, 30.5, 50.5, `{"addr:housenumber":"7","addr:street":"Tverskaya","building":"yes"}`),
-			)
-			return
-		}
-		writePostpass(t, w, testTimestamp)
-	}))
-	defer srv.Close()
-
-	repo := newTestRepository(t, srv.URL, nil)
-
-	node, err := repo.GetNode(42)
-	if err != nil {
-		t.Fatalf("GetNode(42): %v", err)
-	}
-	if node.ID != 42 || node.Lon != 30.5 || node.Lat != 50.5 {
-		t.Errorf("GetNode(42) = id %d (%v,%v)", node.ID, node.Lon, node.Lat)
-	}
-	if got, want := node.Tags.Find("addr:street"), "Tverskaya"; got != want {
-		t.Errorf("addr:street = %q, want %q", got, want)
-	}
-
-	query := queries[0]
-	if !strings.Contains(query, "osm_id = 42") {
-		t.Errorf("query does not filter by id:\n%s", query)
-	}
-	if !strings.Contains(query, "LIMIT 1") {
-		t.Errorf("query has no LIMIT 1:\n%s", query)
-	}
-	if strings.Contains(query, "ST_MakeEnvelope") {
-		t.Errorf("GetNode query unexpectedly has a bbox:\n%s", query)
-	}
-
-	if _, err := repo.GetNode(43); !errors.Is(err, osmrepo.ErrNotFound) {
-		t.Errorf("GetNode(43) error = %v, want osmrepo.ErrNotFound", err)
-	}
-}
-
 func TestTimestampChangeBetweenPages(t *testing.T) {
 	var mu sync.Mutex
 	page := 0
@@ -268,7 +217,7 @@ func TestTimestampChangeBetweenPages(t *testing.T) {
 
 	var nodes int
 	var gotErr error
-	for node, err := range repo.IterNodes() {
+	for node, err := range repo.IterAddressNodes() {
 		if err != nil {
 			gotErr = err
 			break
@@ -316,9 +265,9 @@ func TestRetryOnServerError(t *testing.T) {
 	})
 
 	var nodes int
-	for node, err := range repo.IterNodes() {
+	for node, err := range repo.IterAddressNodes() {
 		if err != nil {
-			t.Fatalf("IterNodes: %v", err)
+			t.Fatalf("IterAddressNodes: %v", err)
 		}
 		if node != nil {
 			nodes++
@@ -355,7 +304,7 @@ func TestBadRequestIsNotRetried(t *testing.T) {
 	})
 
 	var gotErr error
-	for _, err := range repo.IterNodes() {
+	for _, err := range repo.IterAddressNodes() {
 		if err != nil {
 			gotErr = err
 			break
@@ -407,9 +356,9 @@ func TestRetryOnTooManyRequests(t *testing.T) {
 	})
 
 	var nodes int
-	for node, err := range repo.IterNodes() {
+	for node, err := range repo.IterAddressNodes() {
 		if err != nil {
-			t.Fatalf("IterNodes: %v", err)
+			t.Fatalf("IterAddressNodes: %v", err)
 		}
 		if node != nil {
 			nodes++
@@ -448,7 +397,7 @@ func TestMetadata(t *testing.T) {
 	defer srv.Close()
 
 	repo := newTestRepository(t, srv.URL, nil)
-	for range repo.IterNodes() {
+	for range repo.IterAddressNodes() {
 		break
 	}
 
@@ -476,9 +425,9 @@ func TestEmptyTimestampIsIgnored(t *testing.T) {
 
 	repo := newTestRepository(t, srv.URL, nil)
 	var nodes int
-	for node, err := range repo.IterNodes() {
+	for node, err := range repo.IterAddressNodes() {
 		if err != nil {
-			t.Fatalf("IterNodes: %v", err)
+			t.Fatalf("IterAddressNodes: %v", err)
 		}
 		if node != nil {
 			nodes++
@@ -577,10 +526,8 @@ func TestQueriesHaveNoTrailingSemicolon(t *testing.T) {
 	repo := newTestRepository(t, "http://127.0.0.1:1", func(c *Config) { c.Locale = "ru" })
 	queries := map[string]string{
 		"nodes":         repo.nodesSQL(0),
-		"node":          nodeSQL(1),
 		"line ways":     repo.lineWaysSQL(0),
 		"polygon ways":  repo.polygonWaysSQL(0),
-		"way lookup":    wayLookupSQL(1),
 		"relations":     repo.relationGeometrySQL(0),
 		"localizations": repo.relationLocalizationSQL(0),
 	}
@@ -593,13 +540,7 @@ func TestQueriesHaveNoTrailingSemicolon(t *testing.T) {
 
 func TestCountsAreZero(t *testing.T) {
 	repo := newTestRepository(t, "http://127.0.0.1:1", nil)
-	if got := repo.CountNodes(); got != 0 {
-		t.Errorf("CountNodes = %d, want 0", got)
-	}
-	if got := repo.CountWays(); got != 0 {
-		t.Errorf("CountWays = %d, want 0", got)
-	}
-	if got := repo.CountRelations(); got != 0 {
-		t.Errorf("CountRelations = %d, want 0", got)
+	if got := repo.Counts(); got != (osmrepo.Counts{}) {
+		t.Errorf("Counts = %+v, want zero", got)
 	}
 }

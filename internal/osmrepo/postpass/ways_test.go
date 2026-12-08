@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -75,12 +74,9 @@ func (l *wayQueryLog) queries(kind string) []string {
 	return slices.Clone(l.byKind[kind])
 }
 
-// wayQueryKind classifies a way query by the table it reads. The GetWay
-// lookup joins both tables, so it is checked first.
+// wayQueryKind classifies a way query by the table it reads.
 func wayQueryKind(sql string) string {
 	switch {
-	case strings.Contains(sql, "LEFT JOIN postpass_line"):
-		return "lookup"
 	case strings.Contains(sql, "FROM postpass_line"):
 		return "line"
 	case strings.Contains(sql, "FROM postpass_polygon"):
@@ -138,22 +134,22 @@ func iterWayRow(t *testing.T, id int64, nodeIDs []int64, tags map[string]string,
 	return wayRowJSON(t, id, nodeIDs, tags, map[string]any{"geom": encodeWKBBase64(t, geom)})
 }
 
-func wayIDs(ways []*osm.Way) []osm.WayID {
+func wayIDs(ways []osmrepo.Way) []osm.WayID {
 	ids := make([]osm.WayID, len(ways))
 	for i, way := range ways {
-		ids[i] = way.ID
+		ids[i] = way.Object.ID
 	}
 	return ids
 }
 
-func collectWays(t *testing.T, repo *Repository) []*osm.Way {
+func collectWays(t *testing.T, repo *Repository) []osmrepo.Way {
 	t.Helper()
-	var ways []*osm.Way
+	var ways []osmrepo.Way
 	for way, err := range repo.IterWays() {
 		if err != nil {
 			t.Fatalf("IterWays: %v", err)
 		}
-		if way == nil {
+		if way.Object == nil {
 			t.Fatal("IterWays yielded a nil way without an error")
 		}
 		ways = append(ways, way)
@@ -186,16 +182,19 @@ func TestIterWaysLine(t *testing.T) {
 		t.Fatalf("got %d ways, want 1", len(ways))
 	}
 	way := ways[0]
-	if way.ID != 10 {
-		t.Errorf("way ID = %d, want 10", way.ID)
+	if way.Kind != osmrepo.WayRoad {
+		t.Errorf("way kind = %d, want WayRoad", way.Kind)
 	}
-	if !way.Visible {
+	if way.Object.ID != 10 {
+		t.Errorf("way ID = %d, want 10", way.Object.ID)
+	}
+	if !way.Object.Visible {
 		t.Error("way is not visible")
 	}
-	if got := way.Tags.Find("highway"); got != "residential" {
+	if got := way.Object.Tags.Find("highway"); got != "residential" {
 		t.Errorf("highway = %q, want residential", got)
 	}
-	if got := way.Tags.Find("name"); got != "Main Street" {
+	if got := way.Object.Tags.Find("name"); got != "Main Street" {
 		t.Errorf("name = %q, want Main Street", got)
 	}
 	wantNodes := osm.WayNodes{
@@ -203,8 +202,8 @@ func TestIterWaysLine(t *testing.T) {
 		{ID: 102, Lon: 3.5, Lat: 4.5},
 		{ID: 103, Lon: 5.5, Lat: 6.5},
 	}
-	if !slices.Equal(way.Nodes, wantNodes) {
-		t.Errorf("nodes = %v, want %v", way.Nodes, wantNodes)
+	if !slices.Equal(way.Object.Nodes, wantNodes) {
+		t.Errorf("nodes = %v, want %v", way.Object.Nodes, wantNodes)
 	}
 
 	lineQueries := queries.queries("line")
@@ -265,6 +264,9 @@ func TestIterWaysPolygonBuilding(t *testing.T) {
 			return []string{
 				iterWayRow(t, 20, []int64{201, 202, 203, 204, 205},
 					map[string]string{"building": "yes", "addr:housenumber": "1", "addr:street": "A"}, exactRing),
+				// A plain building has no address and is not a cache object.
+				iterWayRow(t, 21, []int64{211, 212, 213, 211},
+					map[string]string{"building": "yes"}, exactRing),
 				iterWayRow(t, 22, []int64{221, 222},
 					map[string]string{"building": "house", "addr:housenumber": "2", "addr:street": "A"}, shortRing),
 			}
@@ -287,8 +289,11 @@ func TestIterWaysPolygonBuilding(t *testing.T) {
 		{ID: 204, Lon: 10, Lat: 11},
 		{ID: 205, Lon: 10, Lat: 10},
 	}
-	if !slices.Equal(ways[0].Nodes, wantExact) {
-		t.Errorf("exact building nodes = %v, want %v", ways[0].Nodes, wantExact)
+	if ways[0].Kind != osmrepo.WayBuilding {
+		t.Errorf("way kind = %d, want WayBuilding", ways[0].Kind)
+	}
+	if !slices.Equal(ways[0].Object.Nodes, wantExact) {
+		t.Errorf("exact building nodes = %v, want %v", ways[0].Object.Nodes, wantExact)
 	}
 
 	wantShort := osm.WayNodes{
@@ -297,8 +302,8 @@ func TestIterWaysPolygonBuilding(t *testing.T) {
 		{Lon: 21, Lat: 21},
 		{Lon: 20, Lat: 20},
 	}
-	if !slices.Equal(ways[1].Nodes, wantShort) {
-		t.Errorf("mismatched building nodes = %v, want zero ids and ring coordinates %v", ways[1].Nodes, wantShort)
+	if !slices.Equal(ways[1].Object.Nodes, wantShort) {
+		t.Errorf("mismatched building nodes = %v, want zero ids and ring coordinates %v", ways[1].Object.Nodes, wantShort)
 	}
 	if !strings.Contains(logs.String(), "id=22") {
 		t.Errorf("no warning for the mismatched building way:\n%s", logs.String())
@@ -320,9 +325,11 @@ func TestIterWaysMergeOrder(t *testing.T) {
 			}
 		case "polygon":
 			return []string{
-				iterWayRow(t, 2, []int64{21, 22, 23, 21}, map[string]string{"building": "yes"},
+				iterWayRow(t, 2, []int64{21, 22, 23, 21},
+					map[string]string{"building": "yes", "addr:housenumber": "2", "addr:street": "A"},
 					orb.Polygon{{{2, 2}, {3, 2}, {3, 3}, {2, 2}}}),
-				iterWayRow(t, 4, []int64{41, 42, 43, 41}, map[string]string{"building": "yes"},
+				iterWayRow(t, 4, []int64{41, 42, 43, 41},
+					map[string]string{"building": "yes", "addr:housenumber": "4", "addr:street": "A"},
 					orb.Polygon{{{4, 4}, {5, 4}, {5, 5}, {4, 4}}}),
 			}
 		default:
@@ -348,7 +355,8 @@ func TestIterWaysDuplicateID(t *testing.T) {
 			return []string{iterWayRow(t, 7, []int64{71, 72}, map[string]string{"highway": "residential"},
 				orb.LineString{{0, 0}, {0.5, 0.5}})}
 		case "polygon":
-			return []string{iterWayRow(t, 7, []int64{71, 72, 71}, map[string]string{"building": "yes"},
+			return []string{iterWayRow(t, 7, []int64{71, 72, 71},
+				map[string]string{"building": "yes", "addr:housenumber": "7", "addr:street": "A"},
 				orb.Polygon{{{0, 0}, {1, 0}, {0, 0}}})}
 		default:
 			t.Errorf("unexpected %s query", kind)
@@ -361,8 +369,8 @@ func TestIterWaysDuplicateID(t *testing.T) {
 	if len(ways) != 1 {
 		t.Fatalf("got %d ways, want the duplicate id yielded once", len(ways))
 	}
-	if ways[0].ID != 7 || ways[0].Tags.Find("highway") != "residential" {
-		t.Errorf("way = id %d tags %v, want the line variant of id 7", ways[0].ID, ways[0].Tags)
+	if ways[0].Object.ID != 7 || ways[0].Object.Tags.Find("highway") != "residential" {
+		t.Errorf("way = id %d tags %v, want the line variant of id 7", ways[0].Object.ID, ways[0].Object.Tags)
 	}
 }
 
@@ -465,7 +473,7 @@ func TestIterWaysSkipsMalformedBuilding(t *testing.T) {
 					map[string]string{"building": "yes"},
 					map[string]any{"geom": base64.StdEncoding.EncodeToString([]byte("not wkb at all"))}),
 				iterWayRow(t, 3, []int64{31, 32, 33, 31},
-					map[string]string{"building": "yes"}, goodRing),
+					map[string]string{"building": "yes", "addr:housenumber": "3", "addr:street": "A"}, goodRing),
 			}
 		default:
 			t.Errorf("unexpected %s query", kind)
@@ -506,7 +514,8 @@ func TestIterWaysMultiComponentPolicy(t *testing.T) {
 			}
 		case "polygon":
 			return []string{
-				iterWayRow(t, 30, []int64{301, 302, 303, 304, 305}, map[string]string{"building": "yes"}, multiPolygon),
+				iterWayRow(t, 30, []int64{301, 302, 303, 304, 305},
+					map[string]string{"building": "yes", "addr:housenumber": "30", "addr:street": "A"}, multiPolygon),
 			}
 		default:
 			t.Errorf("unexpected %s query", kind)
@@ -526,8 +535,8 @@ func TestIterWaysMultiComponentPolicy(t *testing.T) {
 		{ID: 304, Lon: 10, Lat: 11},
 		{ID: 305, Lon: 10, Lat: 10},
 	}
-	if !slices.Equal(ways[0].Nodes, wantNodes) {
-		t.Errorf("nodes = %v, want first polygon ring %v", ways[0].Nodes, wantNodes)
+	if !slices.Equal(ways[0].Object.Nodes, wantNodes) {
+		t.Errorf("nodes = %v, want first polygon ring %v", ways[0].Object.Nodes, wantNodes)
 	}
 	logText := logs.String()
 	if !strings.Contains(logText, "id=29") || !strings.Contains(logText, "2 components") {
@@ -562,109 +571,11 @@ func TestIterWaysPostgresNodeIDs(t *testing.T) {
 	if len(ways) != 1 {
 		t.Fatalf("got %d ways, want 1", len(ways))
 	}
-	if got, want := ways[0].Nodes[0].ID, osm.NodeID(501); got != want {
+	if got, want := ways[0].Object.Nodes[0].ID, osm.NodeID(501); got != want {
 		t.Errorf("first node id = %d, want %d", got, want)
 	}
-	if got, want := ways[0].Nodes[1].ID, osm.NodeID(502); got != want {
+	if got, want := ways[0].Object.Nodes[1].ID, osm.NodeID(502); got != want {
 		t.Errorf("second node id = %d, want %d", got, want)
-	}
-}
-
-func TestGetWay(t *testing.T) {
-	lineGeom := orb.LineString{{1, 2}, {3, 4}}
-	polyRing := orb.Polygon{{{10, 10}, {11, 10}, {11, 11}, {10, 10}}}
-	bothLine := orb.LineString{{5, 5}, {6, 6}}
-	bothPoly := orb.Polygon{{{7, 7}, {8, 7}, {8, 8}, {7, 7}}}
-
-	srv, queries := serveWays(t, func(kind string, page int, sql string) []string {
-		if kind != "lookup" {
-			t.Errorf("unexpected %s query for GetWay", kind)
-			return nil
-		}
-		switch {
-		case strings.Contains(sql, "w.id = 42"):
-			return []string{wayRowJSON(t, 42, []int64{421, 422}, map[string]string{"highway": "service"},
-				map[string]any{"line_geom": encodeWKBBase64(t, lineGeom)})}
-		case strings.Contains(sql, "w.id = 43"):
-			return []string{wayRowJSON(t, 43, []int64{431, 432, 433, 431}, map[string]string{"building": "yes"},
-				map[string]any{"poly_geom": encodeWKBBase64(t, polyRing)})}
-		case strings.Contains(sql, "w.id = 44"):
-			return []string{wayRowJSON(t, 44, []int64{441}, map[string]string{"building": "yes"}, nil)}
-		case strings.Contains(sql, "w.id = 45"):
-			return []string{wayRowJSON(t, 45, []int64{451, 452}, map[string]string{"building": "yes"},
-				map[string]any{
-					"line_geom": encodeWKBBase64(t, bothLine),
-					"poly_geom": encodeWKBBase64(t, bothPoly),
-				})}
-		case strings.Contains(sql, "w.id = 99"):
-			return nil
-		default:
-			t.Errorf("unexpected lookup query:\n%s", sql)
-			return nil
-		}
-	})
-
-	repo := newTestRepository(t, srv.URL, nil)
-
-	way, err := repo.GetWay(42)
-	if err != nil {
-		t.Fatalf("GetWay(42): %v", err)
-	}
-	wantLine := osm.WayNodes{{ID: 421, Lon: 1, Lat: 2}, {ID: 422, Lon: 3, Lat: 4}}
-	if way.ID != 42 || !slices.Equal(way.Nodes, wantLine) {
-		t.Errorf("GetWay(42) = id %d nodes %v, want id 42 nodes %v", way.ID, way.Nodes, wantLine)
-	}
-
-	way, err = repo.GetWay(43)
-	if err != nil {
-		t.Fatalf("GetWay(43): %v", err)
-	}
-	wantRing := osm.WayNodes{
-		{ID: 431, Lon: 10, Lat: 10},
-		{ID: 432, Lon: 11, Lat: 10},
-		{ID: 433, Lon: 11, Lat: 11},
-		{ID: 431, Lon: 10, Lat: 10},
-	}
-	if way.ID != 43 || !slices.Equal(way.Nodes, wantRing) {
-		t.Errorf("GetWay(43) = id %d nodes %v, want polygon ring %v", way.ID, way.Nodes, wantRing)
-	}
-
-	way, err = repo.GetWay(45)
-	if err != nil {
-		t.Fatalf("GetWay(45): %v", err)
-	}
-	if len(way.Nodes) != len(bothLine) || way.Nodes[0].Lon != 5 || way.Nodes[0].Lat != 5 {
-		t.Errorf("GetWay(45) nodes = %v, want the line geometry to be preferred", way.Nodes)
-	}
-
-	if _, err := repo.GetWay(44); err == nil {
-		t.Error("GetWay(44) succeeded, want an error for a way without geometry")
-	} else if errors.Is(err, osmrepo.ErrNotFound) {
-		t.Errorf("GetWay(44) error = %v, want a geometry error, not ErrNotFound", err)
-	}
-
-	if _, err := repo.GetWay(99); !errors.Is(err, osmrepo.ErrNotFound) {
-		t.Errorf("GetWay(99) error = %v, want osmrepo.ErrNotFound", err)
-	}
-
-	lookupQueries := queries.queries("lookup")
-	if len(lookupQueries) != 5 {
-		t.Fatalf("got %d lookup queries, want 5", len(lookupQueries))
-	}
-	first := lookupQueries[0]
-	for _, want := range []string{
-		"w.nodes AS node_ids",
-		"LEFT JOIN postpass_line l",
-		"LEFT JOIN postpass_polygon p",
-		"w.id = 42",
-		"LIMIT 1",
-	} {
-		if !strings.Contains(first, want) {
-			t.Errorf("lookup query missing %q:\n%s", want, first)
-		}
-	}
-	if strings.Contains(first, "ST_MakeEnvelope") {
-		t.Errorf("GetWay query unexpectedly has a bbox:\n%s", first)
 	}
 }
 
@@ -725,7 +636,6 @@ func TestWayQueryKind(t *testing.T) {
 	cases := map[string]string{
 		"SELECT ... FROM postpass_line l JOIN planet_osm_ways w":    "line",
 		"SELECT ... FROM postpass_polygon p JOIN planet_osm_ways w": "polygon",
-		"FROM planet_osm_ways w LEFT JOIN postpass_line l ON ...":   "lookup",
 		"FROM postpass_point": "other",
 	}
 	for sql, want := range cases {
@@ -746,8 +656,8 @@ func TestIterWaysHTTPErrorIsFatal(t *testing.T) {
 	repo := newTestRepository(t, srv.URL, func(c *Config) { c.MaxRetries = 1 })
 	var gotErr error
 	for way, err := range repo.IterWays() {
-		if way != nil {
-			t.Errorf("yielded %v with an error", way)
+		if way.Object != nil {
+			t.Errorf("yielded %v with an error", way.Object)
 		}
 		gotErr = err
 		break

@@ -1,11 +1,12 @@
-// Package osmrepo defines the source-agnostic OSM repository the generator
-// reads. The PBF implementation lives in osmrepo/pbf; other sources (prepared
-// exports, Postpass, ...) can implement the same interface.
+// Package osmrepo defines the classified OSM repository the generator reads.
+// The PBF implementation lives in osmrepo/pbf; other sources (prepared exports,
+// Postpass, ...) can implement the same interface.
 //
-// Source is deliberately a raw OSM stream: the generator's output depends on
-// the parsed OSM objects, not on how a source produced them. Capabilities that
-// not every source can provide are optional interfaces, and callers must fall
-// back when the repository does not implement one.
+// Repository is a semantic stream: every source applies the same classification
+// rules (ClassifyWay, ClassifyRelation) and yields only the objects the
+// generator consumes, tagged with their kind. This keeps the generator free of
+// source-specific filters and optional capability checks: relation geometry and
+// node coordinates are required operations.
 package osmrepo
 
 import (
@@ -17,63 +18,162 @@ import (
 	"github.com/paulmach/osm"
 )
 
-var (
-	// ErrNotFound reports that an object is not present in the repository.
-	ErrNotFound = errors.New("osm object not found")
-	// ErrUnsupported reports that a repository cannot serve an optional
-	// capability the caller needs.
-	ErrUnsupported = errors.New("operation not supported by the repository")
-)
+// ErrNotFound reports that an object is not present in the repository.
+var ErrNotFound = errors.New("osm object not found")
 
-// Source is the raw OSM stream consumed by the generator.
-type Source interface {
-	IterNodes() iter.Seq2[*osm.Node, error]
-	IterWays() iter.Seq2[*osm.Way, error]
-	IterRelations() iter.Seq2[*osm.Relation, error]
+// Repository is the classified OSM stream consumed by the generator.
+type Repository interface {
+	// IterAddressNodes yields nodes that classify as address buildings, in
+	// source order.
+	IterAddressNodes() iter.Seq2[*osm.Node, error]
+	// IterWays yields the relevant ways, in source order.
+	IterWays() iter.Seq2[Way, error]
+	// IterRelations yields the relevant relations, in source order.
+	IterRelations() iter.Seq2[Relation, error]
 
-	CountNodes() int64
-	CountWays() int64
-	CountRelations() int64
+	// RelationPolygon returns the geometry of a relation yielded by
+	// IterRelations.
+	RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, error)
+	// NodeCoords resolves the locations of ids into dst. dst must have room
+	// for every id. A missing node has Found == false and is not an error by
+	// itself.
+	NodeCoords(ids []osm.NodeID, dst []NodeCoord) error
 
+	// Counts reports approximate stream sizes. They are used for progress
+	// output only and may be overestimates or zero.
+	Counts() Counts
+	// Metadata describes the data the repository serves.
+	Metadata() Metadata
+	// Stats reports the counters of the node coordinate cache, if any.
+	Stats() CoordCacheStats
 	Close() error
 }
 
-// WaySource can look ways up by id. The generator needs it to assemble
-// relation geometry from member ways.
-type WaySource interface {
-	GetWay(id osm.WayID) (*osm.Way, error)
+// WayKind is the role a way plays in the cache.
+type WayKind uint8
+
+const (
+	// WayRoad is a way on the cached road network.
+	WayRoad WayKind = iota
+	// WayBuilding is an addressable building drawn as a way.
+	WayBuilding
+)
+
+// Way is one classified way.
+type Way struct {
+	Object *osm.Way
+	Kind   WayKind
 }
 
-// NodeSource can look nodes up by id. It is the fallback for sources without
-// a batch coordinate lookup.
-type NodeSource interface {
-	GetNode(id osm.NodeID) (*osm.Node, error)
+// RelationKind is one role a relation plays in the cache. A relation can carry
+// several roles at once (an administrative boundary that is also a protected
+// area, for instance); the generator applies its own precedence between them.
+type RelationKind uint8
+
+const (
+	// RelationZone is a boundary or place whose polygon feeds the border
+	// trees (region or settlement).
+	RelationZone RelationKind = 1 << iota
+	// RelationBuilding is an addressable multipolygon building.
+	RelationBuilding
+	// RelationArea is an industrial/quarry or protected area that is filled
+	// with sparse points.
+	RelationArea
+	// RelationTranslation carries name translations for the localization
+	// cache.
+	RelationTranslation
+)
+
+// RelationKinds is a bitset of RelationKind values.
+type RelationKinds uint8
+
+// Has reports whether kind is set.
+func (k RelationKinds) Has(kind RelationKind) bool { return uint8(k)&uint8(kind) != 0 }
+
+// Relation is one classified relation.
+type Relation struct {
+	Object *osm.Relation
+	Kinds  RelationKinds
 }
 
-// NodeCoordSource can resolve many node locations in one call without
-// decoding whole nodes.
-type NodeCoordSource interface {
-	GetNodeCoords(ids []osm.NodeID, dst []NodeCoord) error
+// Counts are the approximate sizes of the classified streams. They feed
+// progress output only.
+type Counts struct {
+	AddressNodes         int64
+	RoadWays             int64
+	BuildingWays         int64
+	ZoneRelations        int64
+	BuildingRelations    int64
+	AreaRelations        int64
+	TranslationRelations int64
 }
 
-// RelationPolygonSource can render the geometry of a relation itself. Sources
-// that can do this avoid the member-way lookup entirely.
-type RelationPolygonSource interface {
-	RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, bool)
+// IsAddressBuilding reports whether tags describe an addressable building:
+// a building with a house number and a street.
+func IsAddressBuilding(tags osm.Tags) bool {
+	return tags.HasTag("building") &&
+		tags.HasTag("addr:housenumber") &&
+		tags.HasTag("addr:street")
 }
 
-// MetadataSource reports generation metadata of the source.
-type MetadataSource interface {
-	Metadata() Metadata
+// IsRoadHighway reports whether tags put the way on the cached road network.
+func IsRoadHighway(tags osm.Tags) bool {
+	switch tags.Find("highway") {
+	case "motorway", "trunk", "primary", "secondary", "tertiary", "residential", "unclassified":
+		return true
+	}
+	return false
 }
 
-// StatsSource exposes the statistics of the node coordinate cache.
-type StatsSource interface {
-	CoordCacheStats() CoordCacheStats
+// ClassifyWay returns the way's role. Addressable buildings are classified
+// first, matching the generator's original precedence; ok is false for ways the
+// generator ignores.
+func ClassifyWay(tags osm.Tags) (kind WayKind, ok bool) {
+	if IsAddressBuilding(tags) {
+		return WayBuilding, true
+	}
+	if IsRoadHighway(tags) {
+		return WayRoad, true
+	}
+	return 0, false
 }
 
-// NodeCoord is the location of a node resolved by GetNodeCoords. Found is
-// false when the node is not in the repository.
+// ClassifyRelation returns every role a relation plays. Only boundary and
+// multipolygon relations can be zones, buildings or areas; associatedStreet and
+// route relations carry name translations. All applicable bits are set, so the
+// generator can apply its own precedence (area, then building, then zone).
+func ClassifyRelation(tags osm.Tags) RelationKinds {
+	var kinds RelationKinds
+
+	switch tags.Find("type") {
+	case "boundary", "multipolygon":
+		switch tags.Find("landuse") {
+		case "quarry", "industrial":
+			kinds |= RelationKinds(RelationArea)
+		}
+		if tags.Find("boundary") == "protected_area" {
+			kinds |= RelationKinds(RelationArea)
+		}
+		if IsAddressBuilding(tags) {
+			kinds |= RelationKinds(RelationBuilding)
+		}
+		switch tags.Find("admin_level") {
+		case "2", "4":
+			kinds |= RelationKinds(RelationZone)
+		}
+		switch tags.Find("place") {
+		case "city", "town", "village", "hamlet", "isolated_dwelling", "farm":
+			kinds |= RelationKinds(RelationZone)
+		}
+	case "associatedStreet", "route":
+		kinds |= RelationKinds(RelationTranslation)
+	}
+
+	return kinds
+}
+
+// NodeCoord is the location of a node resolved by NodeCoords. Found is false
+// when the node is not in the repository.
 type NodeCoord struct {
 	Lon, Lat float64
 	Found    bool

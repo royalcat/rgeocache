@@ -1,4 +1,4 @@
-// Package pbf adapts the osmpbfdb reader to osmrepo.Source.
+// Package pbf adapts the osmpbfdb reader to osmrepo.Repository.
 package pbf
 
 import (
@@ -7,68 +7,109 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/paulmach/orb"
 	"github.com/paulmach/osm"
 	"github.com/royalcat/osmpbfdb"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
-// Repository is an osmrepo.Source backed by an osmpbfdb database.
+// Repository is an osmrepo.Repository backed by an osmpbfdb database.
 type Repository struct {
 	db osmpbfdb.OsmDB
 }
 
-// New wraps db as an osmrepo.Source.
+// New wraps db as an osmrepo.Repository.
 func New(db osmpbfdb.OsmDB) *Repository {
 	return &Repository{db: db}
 }
 
-var (
-	_ osmrepo.Source          = (*Repository)(nil)
-	_ osmrepo.WaySource       = (*Repository)(nil)
-	_ osmrepo.NodeSource      = (*Repository)(nil)
-	_ osmrepo.NodeCoordSource = (*Repository)(nil)
-	_ osmrepo.StatsSource     = (*Repository)(nil)
-)
+var _ osmrepo.Repository = (*Repository)(nil)
 
-func (r *Repository) IterNodes() iter.Seq2[*osm.Node, error] {
-	return r.db.IterNodes()
+// IterAddressNodes yields the address nodes of the database, in node id order.
+func (r *Repository) IterAddressNodes() iter.Seq2[*osm.Node, error] {
+	return func(yield func(*osm.Node, error) bool) {
+		for node, err := range r.db.IterNodes() {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if node == nil || !osmrepo.IsAddressBuilding(node.Tags) {
+				continue
+			}
+			if !yield(node, nil) {
+				return
+			}
+		}
+	}
 }
 
-func (r *Repository) IterWays() iter.Seq2[*osm.Way, error] {
-	return r.db.IterWays()
+// IterWays yields the ways the generator consumes, classified by kind, in way
+// id order.
+func (r *Repository) IterWays() iter.Seq2[osmrepo.Way, error] {
+	return func(yield func(osmrepo.Way, error) bool) {
+		for way, err := range r.db.IterWays() {
+			if err != nil {
+				yield(osmrepo.Way{}, err)
+				return
+			}
+			if way == nil {
+				continue
+			}
+			kind, ok := osmrepo.ClassifyWay(way.Tags)
+			if !ok {
+				continue
+			}
+			if !yield(osmrepo.Way{Object: way, Kind: kind}, nil) {
+				return
+			}
+		}
+	}
 }
 
-func (r *Repository) IterRelations() iter.Seq2[*osm.Relation, error] {
-	return r.db.IterRelations()
+// IterRelations yields the relations the generator consumes, classified by
+// kind, in relation id order.
+func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
+	return func(yield func(osmrepo.Relation, error) bool) {
+		for rel, err := range r.db.IterRelations() {
+			if err != nil {
+				yield(osmrepo.Relation{}, err)
+				return
+			}
+			if rel == nil {
+				continue
+			}
+			kinds := osmrepo.ClassifyRelation(rel.Tags)
+			if kinds == 0 {
+				continue
+			}
+			if !yield(osmrepo.Relation{Object: rel, Kinds: kinds}, nil) {
+				return
+			}
+		}
+	}
 }
 
-func (r *Repository) CountNodes() int64 {
-	return r.db.CountNodes()
+// wayGetterFunc adapts the private getWay method to osmrepo.WayGetter.
+type wayGetterFunc func(id osm.WayID) (*osm.Way, error)
+
+func (f wayGetterFunc) GetWay(id osm.WayID) (*osm.Way, error) { return f(id) }
+
+// RelationPolygon assembles the geometry of a relation from its member ways.
+func (r *Repository) RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, error) {
+	if rel == nil {
+		return nil, osmrepo.ErrNotFound
+	}
+	return osmrepo.BuildPolygon(rel.Members, wayGetterFunc(r.getWay), r)
 }
 
-func (r *Repository) CountWays() int64 {
-	return r.db.CountWays()
-}
-
-func (r *Repository) CountRelations() int64 {
-	return r.db.CountRelations()
-}
-
-func (r *Repository) Close() error {
-	return r.db.Close()
-}
-
-func (r *Repository) GetWay(id osm.WayID) (*osm.Way, error) {
+// getWay looks a member way up for relation geometry assembly.
+func (r *Repository) getWay(id osm.WayID) (*osm.Way, error) {
 	return r.db.GetWay(id)
 }
 
-func (r *Repository) GetNode(id osm.NodeID) (*osm.Node, error) {
-	return r.db.GetNode(id)
-}
-
-// coordScratchPool holds the osmpbfdb-typed destination buffers that
-// GetNodeCoords converts into osmrepo.NodeCoord buffers. The arrays contain no
-// pointers, so they can be reused without clearing.
+// coordScratchPool holds the osmpbfdb-typed destination buffers that NodeCoords
+// converts into osmrepo.NodeCoord buffers. The arrays contain no pointers, so
+// they can be reused without clearing.
 var coordScratchPool = sync.Pool{
 	New: func() any {
 		s := make([]osmpbfdb.NodeCoord, 0, 16)
@@ -76,10 +117,10 @@ var coordScratchPool = sync.Pool{
 	},
 }
 
-// GetNodeCoords implements osmrepo.NodeCoordSource. It uses the database's
-// batch resolver when available and otherwise looks every node up with
-// GetNode; a missing node is reported as Found == false, not as a batch error.
-func (r *Repository) GetNodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) error {
+// NodeCoords resolves node locations. It uses the database's batch resolver
+// when available and otherwise looks every node up with GetNode; a missing node
+// is reported as Found == false, not as a batch error.
+func (r *Repository) NodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) error {
 	if resolver, ok := r.db.(osmpbfdb.NodeCoordResolver); ok {
 		scratch := coordScratchPool.Get().(*[]osmpbfdb.NodeCoord)
 		coords := slices.Grow((*scratch)[:0], len(ids))[:len(ids)]
@@ -110,8 +151,25 @@ func (r *Repository) GetNodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) er
 	return firstErr
 }
 
-// CoordCacheStats implements osmrepo.StatsSource.
-func (r *Repository) CoordCacheStats() osmrepo.CoordCacheStats {
+// Counts reports the database's object counts as overestimates: the database
+// does not know which objects classify as relevant without a scan, and the
+// counts only drive progress output.
+func (r *Repository) Counts() osmrepo.Counts {
+	return osmrepo.Counts{
+		AddressNodes:  r.db.CountNodes(),
+		RoadWays:      r.db.CountWays(),
+		ZoneRelations: r.db.CountRelations(),
+	}
+}
+
+// Metadata returns an empty metadata block: a PBF file carries no generation
+// timestamp.
+func (r *Repository) Metadata() osmrepo.Metadata {
+	return osmrepo.Metadata{}
+}
+
+// Stats reports the node coordinate cache statistics of the database.
+func (r *Repository) Stats() osmrepo.CoordCacheStats {
 	statser, ok := r.db.(osmpbfdb.CoordCacheStatser)
 	if !ok {
 		return osmrepo.CoordCacheStats{}
@@ -126,4 +184,9 @@ func (r *Repository) CoordCacheStats() osmrepo.CoordCacheStats {
 		Entries:       s.Entries,
 		Bytes:         s.Bytes,
 	}
+}
+
+// Close closes the underlying database.
+func (r *Repository) Close() error {
+	return r.db.Close()
 }

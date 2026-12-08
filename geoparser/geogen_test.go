@@ -5,29 +5,36 @@ import (
 	"testing"
 	"time"
 
+	"github.com/paulmach/orb"
 	"github.com/paulmach/osm"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
-// emptySource is an osmrepo.Source with no objects.
+// emptySource is an osmrepo.Repository with no objects.
 type emptySource struct{}
 
-func (emptySource) IterNodes() iter.Seq2[*osm.Node, error] {
+func (emptySource) IterAddressNodes() iter.Seq2[*osm.Node, error] {
 	return func(yield func(*osm.Node, error) bool) {}
 }
 
-func (emptySource) IterWays() iter.Seq2[*osm.Way, error] {
-	return func(yield func(*osm.Way, error) bool) {}
+func (emptySource) IterWays() iter.Seq2[osmrepo.Way, error] {
+	return func(yield func(osmrepo.Way, error) bool) {}
 }
 
-func (emptySource) IterRelations() iter.Seq2[*osm.Relation, error] {
-	return func(yield func(*osm.Relation, error) bool) {}
+func (emptySource) IterRelations() iter.Seq2[osmrepo.Relation, error] {
+	return func(yield func(osmrepo.Relation, error) bool) {}
 }
 
-func (emptySource) CountNodes() int64     { return 0 }
-func (emptySource) CountWays() int64      { return 0 }
-func (emptySource) CountRelations() int64 { return 0 }
-func (emptySource) Close() error          { return nil }
+func (emptySource) RelationPolygon(*osm.Relation) (orb.MultiPolygon, error) {
+	return nil, osmrepo.ErrNotFound
+}
+
+func (emptySource) NodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) error { return nil }
+
+func (emptySource) Counts() osmrepo.Counts         { return osmrepo.Counts{} }
+func (emptySource) Metadata() osmrepo.Metadata     { return osmrepo.Metadata{} }
+func (emptySource) Stats() osmrepo.CoordCacheStats { return osmrepo.CoordCacheStats{} }
+func (emptySource) Close() error                   { return nil }
 
 // datedSource is an emptySource that also reports metadata.
 type datedSource struct {
@@ -66,7 +73,7 @@ func TestCacheDateCreated(t *testing.T) {
 		}
 	})
 
-	t.Run("source without metadata falls back to now", func(t *testing.T) {
+	t.Run("empty repository metadata falls back to now", func(t *testing.T) {
 		before := time.Now()
 		got := cacheDateCreated(time.Time{}, emptySource{})
 		after := time.Now()

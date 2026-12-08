@@ -16,8 +16,8 @@ import (
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
-// cachedHighwayClasses is the SQL list of highway values the generator keeps.
-// It mirrors geoparser's highwayClasses map; the two must stay in sync.
+// cachedHighwayClasses is the SQL list of highway values the cached road
+// network keeps. It mirrors osmrepo.IsRoadHighway; the two must stay in sync.
 const cachedHighwayClasses = "'motorway','trunk','primary','secondary','tertiary','residential','unclassified'"
 
 // wayKind selects the Postpass table a way is read from. Line ways carry their
@@ -74,29 +74,36 @@ func (r *Repository) polygonWaysSQL(last int64) string {
 		"LIMIT " + strconv.Itoa(r.pageSize)
 }
 
-// wayLookupSQL selects one way by id, with no bbox restriction. Both Postpass
-// geometries are fetched so a way that only exists in one table is still found.
-func wayLookupSQL(id osm.WayID) string {
-	return "SELECT w.id AS id,\n" +
-		"       w.nodes AS node_ids,\n" +
-		"       w.tags AS tags,\n" +
-		"       encode(ST_AsBinary(l.geom), 'base64') AS line_geom,\n" +
-		"       encode(ST_AsBinary(p.geom), 'base64') AS poly_geom\n" +
-		"FROM planet_osm_ways w\n" +
-		"LEFT JOIN postpass_line l ON l.osm_type = 'W' AND l.osm_id = w.id\n" +
-		"LEFT JOIN postpass_polygon p ON p.osm_type = 'W' AND p.osm_id = w.id\n" +
-		"WHERE w.id = " + strconv.FormatInt(int64(id), 10) + "\n" +
-		"LIMIT 1"
-}
-
-// IterWays yields the generator's ways inside the configured bbox, ordered by
-// way id. Line and polygon ways live in different tables, so two keyset-
-// paginated id-ordered streams are merged. An id present in both (a building
-// also tagged as a highway) is yielded once, from the line stream.
+// IterWays yields the generator's classified ways inside the configured bbox,
+// ordered by way id. Line and polygon ways live in different tables, so two
+// keyset-paginated id-ordered streams are merged. An id present in both (a
+// building also tagged as a highway) is yielded once, from the line stream.
 //
 // A single malformed way is logged and skipped; HTTP and row-level errors end
 // the iteration and are yielded as the second value.
-func (r *Repository) IterWays() iter.Seq2[*osm.Way, error] {
+func (r *Repository) IterWays() iter.Seq2[osmrepo.Way, error] {
+	return func(yield func(osmrepo.Way, error) bool) {
+		for way, err := range r.iterMergedWays() {
+			if err != nil {
+				yield(osmrepo.Way{}, err)
+				return
+			}
+			if way == nil {
+				continue
+			}
+			kind, ok := osmrepo.ClassifyWay(way.Tags)
+			if !ok {
+				continue
+			}
+			if !yield(osmrepo.Way{Object: way, Kind: kind}, nil) {
+				return
+			}
+		}
+	}
+}
+
+// iterMergedWays yields the decodable ways of both tables in id order.
+func (r *Repository) iterMergedWays() iter.Seq2[*osm.Way, error] {
 	return func(yield func(*osm.Way, error) bool) {
 		ctx := context.Background()
 
@@ -202,16 +209,12 @@ func (r *Repository) iterWayStream(ctx context.Context, kind wayKind, sqlFor fun
 	}
 }
 
-// wayRow is one row of the way queries, with options[geojson]=false. Geom is
-// the geometry of the paginated streams; LineGeom and PolyGeom are the GetWay
-// lookup columns. Absent or null columns decode to nil.
+// wayRow is one row of the paginated way queries, with options[geojson]=false.
 type wayRow struct {
-	ID       int64           `json:"id"`
-	NodeIDs  json.RawMessage `json:"node_ids"`
-	Tags     json.RawMessage `json:"tags"`
-	Geom     *string         `json:"geom"`
-	LineGeom *string         `json:"line_geom"`
-	PolyGeom *string         `json:"poly_geom"`
+	ID      int64           `json:"id"`
+	NodeIDs json.RawMessage `json:"node_ids"`
+	Tags    json.RawMessage `json:"tags"`
+	Geom    *string         `json:"geom"`
 }
 
 // decodeWayRow decodes one row of a paginated way stream. It returns the row's
@@ -247,57 +250,12 @@ func (r *Repository) decodeWayRow(raw json.RawMessage, kind wayKind) (*osm.Way, 
 		return nil, row.ID, nil
 	}
 
-	way, err := r.buildWay(row.ID, tags, nodeIDs, points, hasHighwayClass(tags))
+	way, err := r.buildWay(row.ID, tags, nodeIDs, points, osmrepo.IsRoadHighway(tags))
 	if err != nil {
 		r.logger.Warn("postpass: skipping way", "id", row.ID, "error", err)
 		return nil, row.ID, nil
 	}
 	return way, row.ID, nil
-}
-
-// GetWay returns one way by id, including ways outside the configured bbox.
-// The line geometry is preferred; a polygon-only way is returned with its
-// exterior ring. The result always carries the geometry's coordinates, and
-// node ids only when they line up with it.
-func (r *Repository) GetWay(id osm.WayID) (*osm.Way, error) {
-	rows, err := r.query(context.Background(), wayLookupSQL(id))
-	if err != nil {
-		return nil, err
-	}
-	if len(rows) == 0 {
-		return nil, osmrepo.ErrNotFound
-	}
-
-	var row wayRow
-	if err := json.Unmarshal(rows[0], &row); err != nil {
-		return nil, fmt.Errorf("postpass: decode way row: %w", err)
-	}
-	tags, err := decodeTags(row.Tags)
-	if err != nil {
-		return nil, fmt.Errorf("postpass: decode way %d tags: %w", row.ID, err)
-	}
-	nodeIDs, err := decodeNodeIDs(row.NodeIDs)
-	if err != nil {
-		return nil, fmt.Errorf("postpass: decode way %d nodes: %w", row.ID, err)
-	}
-
-	encoded, kind := "", wayKindLine
-	switch {
-	case row.LineGeom != nil && *row.LineGeom != "":
-		encoded = *row.LineGeom
-	case row.PolyGeom != nil && *row.PolyGeom != "":
-		encoded, kind = *row.PolyGeom, wayKindPolygon
-	default:
-		return nil, fmt.Errorf("postpass: way %d has no geometry", id)
-	}
-
-	points, err := r.decodeWayPoints(row.ID, encoded, kind, tags.HasTag("building"))
-	if err != nil {
-		return nil, fmt.Errorf("postpass: decode way %d geometry: %w", row.ID, err)
-	}
-	// GetWay feeds relation rings, where the coordinates are what matters, so
-	// a node count mismatch is tolerated here rather than dropping the way.
-	return r.buildWay(row.ID, tags, nodeIDs, points, false)
 }
 
 // decodeWayPoints decodes one way's base64 WKB geometry into the ordered
@@ -405,15 +363,6 @@ func (r *Repository) buildWay(id int64, tags osm.Tags, nodeIDs []int64, points o
 		Nodes:   nodes,
 		Visible: true,
 	}, nil
-}
-
-// hasHighwayClass reports whether the way is part of the cached road network.
-func hasHighwayClass(tags osm.Tags) bool {
-	switch tags.Find("highway") {
-	case "motorway", "trunk", "primary", "secondary", "tertiary", "residential", "unclassified":
-		return true
-	}
-	return false
 }
 
 // decodeNodeIDs decodes the planet_osm_ways.nodes column. Postpass can render

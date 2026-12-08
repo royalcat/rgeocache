@@ -14,6 +14,7 @@ import (
 	"github.com/paulmach/orb"
 	"github.com/paulmach/orb/encoding/wkb"
 	"github.com/paulmach/osm"
+	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
 // localePattern is the shape of a safe OSM locale key. Config.Locale is
@@ -102,40 +103,66 @@ func (r *Repository) resetRelationPolygons() {
 	r.polysMu.Unlock()
 }
 
-// RelationPolygon implements osmrepo.RelationPolygonSource. It returns the
-// geometry stored for a relation by IterRelations, so the generator does not
-// have to assemble the polygon from member ways. Localization relations and
-// unknown ids report false.
-func (r *Repository) RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, bool) {
+// RelationPolygon implements osmrepo.Repository. It returns the geometry
+// stored for a relation by IterRelations, so the generator does not have to
+// assemble the polygon from member ways. Localization relations and unknown
+// ids report osmrepo.ErrNotFound.
+func (r *Repository) RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, error) {
 	if rel == nil {
-		return nil, false
+		return nil, osmrepo.ErrNotFound
 	}
 	r.polysMu.RLock()
 	poly, ok := r.polys[int64(rel.ID)]
 	r.polysMu.RUnlock()
-	return poly, ok
+	if !ok {
+		return nil, osmrepo.ErrNotFound
+	}
+	return poly, nil
 }
 
-// IterRelations yields the relations the generator needs, ordered by relation
-// id. Two keyset-paginated id-ordered streams are merged: geometry relations
-// from postpass_polygon and, when Config.Locale is set, name-translation
-// relations from planet_osm_rels. An id present in both is yielded once, from
-// the geometry stream.
+// IterRelations yields the classified relations the generator needs, ordered by
+// relation id. Two keyset-paginated id-ordered streams are merged: geometry
+// relations from postpass_polygon and, when Config.Locale is set, name-
+// translation relations from planet_osm_rels. An id present in both is yielded
+// once, from the geometry stream.
 //
-// The geometry of every yielded geometry relation is recorded before the
-// relation is yielded, so RelationPolygon can serve the workers that consume
-// it. The map is reset when IterRelations is called; it is deliberately not
-// cleared when the iterator ends, because workers may still resolve relations
-// after the last yield. The generator calls IterRelations twice, but waits for
-// its workers before the second call, so the reset cannot race with them.
+// The geometry of every geometry relation is recorded before the relation is
+// yielded, so RelationPolygon can serve the workers that consume it. The map is
+// reset when IterRelations is called; it is deliberately not cleared when the
+// iterator ends, because workers may still resolve relations after the last
+// yield. The generator calls IterRelations twice, but waits for its workers
+// before the second call, so the reset cannot race with them.
 //
 // A single relation with malformed tags or unusable geometry is logged and
 // skipped, matching the generator's per-object error handling. HTTP errors and
 // rows that cannot be decoded at all end the iteration and are yielded as the
 // second value.
-func (r *Repository) IterRelations() iter.Seq2[*osm.Relation, error] {
+func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
 	r.resetRelationPolygons()
 
+	return func(yield func(osmrepo.Relation, error) bool) {
+		for rel, err := range r.iterMergedRelations() {
+			if err != nil {
+				yield(osmrepo.Relation{}, err)
+				return
+			}
+			if rel == nil {
+				continue
+			}
+			kinds := osmrepo.ClassifyRelation(rel.Tags)
+			if kinds == 0 {
+				continue
+			}
+			if !yield(osmrepo.Relation{Object: rel, Kinds: kinds}, nil) {
+				return
+			}
+		}
+	}
+}
+
+// iterMergedRelations yields the decodable geometry and localization relations
+// in id order.
+func (r *Repository) iterMergedRelations() iter.Seq2[*osm.Relation, error] {
 	return func(yield func(*osm.Relation, error) bool) {
 		ctx := context.Background()
 		geoNext, geoStop := iter.Pull2(r.iterRelationGeometries(ctx))

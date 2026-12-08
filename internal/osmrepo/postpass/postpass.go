@@ -1,21 +1,26 @@
-// Package postpass implements osmrepo.Source on top of a Postpass
+// Package postpass implements osmrepo.Repository on top of a Postpass
 // (https://postpass.geofabrik.de) SQL endpoint.
 //
-// IterNodes and GetNode read postpass_point. IterWays merges postpass_line and
-// postpass_polygon, and GetWay looks a way up in both tables, so every way
-// carries the generator's exact OSM node ids and coordinates. IterRelations
-// reads the geometry relations the generator consumes from postpass_polygon
-// and records each polygon for RelationPolygon; when Config.Locale is set it
-// also reads name-translation relations from planet_osm_rels, so relation
-// geometry never has to be assembled from member ways.
+// IterAddressNodes reads postpass_point. IterWays merges postpass_line and
+// postpass_polygon, so every way carries the generator's exact OSM node ids and
+// coordinates. IterRelations reads the geometry relations the generator
+// consumes from postpass_polygon and records each polygon for RelationPolygon;
+// when Config.Locale is set it also reads name-translation relations from
+// planet_osm_rels, so relation geometry never has to be assembled from member
+// ways. Because ways carry their coordinates, NodeCoords reports every node as
+// missing; the generator never needs it.
+//
+// Every stream is classified with the shared osmrepo rules before it is
+// yielded, so the generator sees the same way and relation kinds as it does
+// from a PBF file.
 //
 // Postpass runs osm2pgsql flex, which reads the relation type into a variable,
 // so the tags stored in postpass_polygon do not contain a type tag. The table
 // only holds relations flex processed as polygons (boundary and multipolygon),
 // and the source restores the tag as type=multipolygon on every geometry
-// relation whose tags omit it; the generator treats multipolygon and boundary
-// alike on every path it uses. Localization relations come from
-// planet_osm_rels, whose tags still carry type.
+// relation whose tags omit it; the shared classifier treats multipolygon and
+// boundary alike. Localization relations come from planet_osm_rels, whose tags
+// still carry type.
 //
 // Every response carries a replication timestamp in postpass_properties. A
 // single Repository remembers the first non-empty timestamp and rejects later
@@ -41,6 +46,7 @@ import (
 	"time"
 
 	"github.com/paulmach/orb"
+	"github.com/paulmach/osm"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
@@ -90,7 +96,7 @@ type Config struct {
 	Logger *slog.Logger
 }
 
-// Repository is an osmrepo.Source backed by a Postpass SQL endpoint.
+// Repository is an osmrepo.Repository backed by a Postpass SQL endpoint.
 type Repository struct {
 	url        string
 	bbox       orb.Bound
@@ -113,13 +119,7 @@ type Repository struct {
 	polys   map[int64]orb.MultiPolygon
 }
 
-var (
-	_ osmrepo.Source                = (*Repository)(nil)
-	_ osmrepo.WaySource             = (*Repository)(nil)
-	_ osmrepo.NodeSource            = (*Repository)(nil)
-	_ osmrepo.RelationPolygonSource = (*Repository)(nil)
-	_ osmrepo.MetadataSource        = (*Repository)(nil)
-)
+var _ osmrepo.Repository = (*Repository)(nil)
 
 // response is the Postpass answer envelope returned with options[geojson]=false.
 type response struct {
@@ -210,15 +210,22 @@ func validateBBox(b orb.Bound) error {
 	return nil
 }
 
-// CountNodes always returns 0; Postpass does not expose a cheap count and the
+// Counts always returns zero: Postpass does not expose a cheap count and the
 // generator only uses counts for progress.
-func (r *Repository) CountNodes() int64 { return 0 }
+func (r *Repository) Counts() osmrepo.Counts { return osmrepo.Counts{} }
 
-// CountWays always returns 0; see CountNodes.
-func (r *Repository) CountWays() int64 { return 0 }
+// NodeCoords implements osmrepo.Repository. Postpass ways carry their node
+// coordinates, so the generator never needs a separate lookup; every id is
+// reported as missing.
+func (r *Repository) NodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) error {
+	for i := range ids {
+		dst[i] = osmrepo.NodeCoord{}
+	}
+	return nil
+}
 
-// CountRelations always returns 0; see CountNodes.
-func (r *Repository) CountRelations() int64 { return 0 }
+// Stats reports no coordinate cache: Postpass serves coordinates with its ways.
+func (r *Repository) Stats() osmrepo.CoordCacheStats { return osmrepo.CoordCacheStats{} }
 
 // Close releases idle HTTP connections.
 func (r *Repository) Close() error {
@@ -226,7 +233,7 @@ func (r *Repository) Close() error {
 	return nil
 }
 
-// Metadata implements osmrepo.MetadataSource. The timestamp is the first
+// Metadata implements osmrepo.Repository. The timestamp is the first
 // replication timestamp seen, parsed as RFC3339 when possible.
 func (r *Repository) Metadata() osmrepo.Metadata {
 	r.mu.Lock()
