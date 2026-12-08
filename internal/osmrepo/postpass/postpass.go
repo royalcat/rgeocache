@@ -9,6 +9,14 @@
 // also reads name-translation relations from planet_osm_rels, so relation
 // geometry never has to be assembled from member ways.
 //
+// Postpass runs osm2pgsql flex, which reads the relation type into a variable,
+// so the tags stored in postpass_polygon do not contain a type tag. The table
+// only holds relations flex processed as polygons (boundary and multipolygon),
+// and the source restores the tag as type=multipolygon on every geometry
+// relation whose tags omit it; the generator treats multipolygon and boundary
+// alike on every path it uses. Localization relations come from
+// planet_osm_rels, whose tags still carry type.
+//
 // Every response carries a replication timestamp in postpass_properties. A
 // single Repository remembers the first non-empty timestamp and rejects later
 // responses from a different replication state, so one run cannot mix data

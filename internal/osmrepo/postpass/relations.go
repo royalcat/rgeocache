@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"iter"
 	"regexp"
+	"sort"
 	"strconv"
 
 	"github.com/paulmach/orb"
@@ -23,10 +24,15 @@ var localePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // relationGeometrySQL selects one page of geometry relations inside the
 // configured bbox, ordered and keyset-paginated by osm_id.
 //
-// The filters mirror the relation kinds the generator consumes: countries and
-// regions (admin_level 2/4), settlements, industrial/quarry areas, protected
-// areas and addressable building relations. The generator applies its own
-// finer filters, so a row is only a candidate here.
+// postpass_polygon only holds relations flex processed as polygons, so the
+// table itself already restricts rows to boundary and multipolygon relations.
+// It cannot be filtered on p.tags->>'type': Postpass reads the relation type
+// into a flex variable, which removes it from the tags stored on the row.
+//
+// The category filters mirror the relation kinds the generator consumes:
+// countries and regions (admin_level 2/4), settlements, industrial/quarry
+// areas, protected areas and addressable building relations. The generator
+// applies its own finer filters, so a row is only a candidate here.
 func (r *Repository) relationGeometrySQL(last int64) string {
 	return "SELECT p.osm_id AS id,\n" +
 		"       p.tags AS tags,\n" +
@@ -34,7 +40,6 @@ func (r *Repository) relationGeometrySQL(last int64) string {
 		"FROM postpass_polygon p\n" +
 		"WHERE p.osm_type = 'R'\n" +
 		"  AND p.geom && " + envelopeExpr(r.bbox) + "\n" +
-		"  AND p.tags->>'type' IN ('multipolygon','boundary')\n" +
 		"  AND (\n" +
 		"        p.tags->>'admin_level' IN ('2','4')\n" +
 		"     OR p.tags->>'place' IN ('city','town','village','hamlet','isolated_dwelling','farm')\n" +
@@ -297,6 +302,16 @@ func (r *Repository) decodeRelationGeometry(raw json.RawMessage) (*osm.Relation,
 	if err != nil {
 		r.logger.Warn("postpass: skipping relation with unusable geometry", "id", row.ID, "error", err)
 		return nil, row.ID, nil
+	}
+
+	// Postpass reads the relation type into a flex variable, so the tags
+	// stored in postpass_polygon never carry it. Restore the tag for every
+	// downstream consumer: parseRelation and cacheRel treat multipolygon and
+	// boundary alike, and parseRelationBuilding requires multipolygon. A row
+	// whose tags do carry a type (a future Postpass change) keeps it.
+	if tags.Find("type") == "" {
+		tags = append(tags, osm.Tag{Key: "type", Value: "multipolygon"})
+		sort.Slice(tags, func(i, j int) bool { return tags[i].Key < tags[j].Key })
 	}
 
 	r.polysMu.Lock()

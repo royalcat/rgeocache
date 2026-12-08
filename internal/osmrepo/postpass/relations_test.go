@@ -147,8 +147,9 @@ func testRelationPolygon() orb.MultiPolygon {
 
 func TestIterRelationsGeometryAndLocalization(t *testing.T) {
 	poly := testRelationPolygon()
+	// Postpass strips the relation type from postpass_polygon tags, so the
+	// geometry row deliberately has none.
 	geometryRow := geometryRelationRow(t, 2, map[string]string{
-		"type":        "boundary",
 		"admin_level": "4",
 		"name":        "Test Region",
 	}, poly)
@@ -197,6 +198,9 @@ func TestIterRelationsGeometryAndLocalization(t *testing.T) {
 	if !geometry.Visible {
 		t.Error("geometry relation is not visible")
 	}
+	if got, want := geometry.Tags.Find("type"), "multipolygon"; got != want {
+		t.Errorf("restored type = %q, want %q", got, want)
+	}
 	if got, want := geometry.Tags.Find("admin_level"), "4"; got != want {
 		t.Errorf("admin_level = %q, want %q", got, want)
 	}
@@ -225,7 +229,6 @@ func TestIterRelationsGeometryAndLocalization(t *testing.T) {
 	for _, want := range []string{
 		"FROM postpass_polygon p",
 		"p.osm_type = 'R'",
-		"p.tags->>'type' IN ('multipolygon','boundary')",
 		"p.tags->>'admin_level' IN ('2','4')",
 		"p.tags->>'place' IN ('city','town','village','hamlet','isolated_dwelling','farm')",
 		"p.tags->>'landuse' IN ('quarry','industrial')",
@@ -239,6 +242,11 @@ func TestIterRelationsGeometryAndLocalization(t *testing.T) {
 		if !strings.Contains(geometryQueries[0], want) {
 			t.Errorf("geometry query missing %q:\n%s", want, geometryQueries[0])
 		}
+	}
+	// Postpass strips the relation type from postpass_polygon tags, so a
+	// filter on it would select nothing.
+	if strings.Contains(geometryQueries[0], "tags->>'type'") {
+		t.Errorf("geometry query filters on the stripped type tag:\n%s", geometryQueries[0])
 	}
 
 	localizationQueries := queries.queries("localization")
@@ -256,6 +264,49 @@ func TestIterRelationsGeometryAndLocalization(t *testing.T) {
 	} {
 		if !strings.Contains(localizationQueries[0], want) {
 			t.Errorf("localization query missing %q:\n%s", want, localizationQueries[0])
+		}
+	}
+}
+
+func TestIterRelationsRestoresMissingTypeTag(t *testing.T) {
+	poly := testRelationPolygon()
+	rows := []string{
+		// postpass_polygon never stores the type tag: Postpass reads it into a
+		// flex variable before writing the tags.
+		geometryRelationRow(t, 1, map[string]string{"place": "city", "name": "No Type"}, poly),
+		// A source that does provide the tag keeps its value.
+		geometryRelationRow(t, 2, map[string]string{"type": "boundary", "admin_level": "2", "name": "With Type"}, poly),
+	}
+
+	srv, _ := serveRelations(t, func(kind string, page int, sql string) []string {
+		if kind != "geometry" {
+			t.Errorf("unexpected %s query", kind)
+			return nil
+		}
+		if page > 1 {
+			return nil
+		}
+		return rows
+	})
+
+	repo, _ := newRelationRepository(t, srv.URL, nil)
+	rels := collectRelations(t, repo)
+	if got, want := relationIDs(rels), []osm.RelationID{1, 2}; !slices.Equal(got, want) {
+		t.Fatalf("relation ids = %v, want %v", got, want)
+	}
+
+	for i, wantType := range []string{"multipolygon", "boundary"} {
+		rel := rels[i]
+		if got := rel.Tags.Find("type"); got != wantType {
+			t.Errorf("relation %d type = %q, want %q", rel.ID, got, wantType)
+		}
+		stored, ok := repo.RelationPolygon(rel)
+		if !ok {
+			t.Errorf("relation %d has no stored polygon", rel.ID)
+			continue
+		}
+		if !stored.Equal(poly) {
+			t.Errorf("relation %d polygon = %v, want %v", rel.ID, stored, poly)
 		}
 	}
 }
