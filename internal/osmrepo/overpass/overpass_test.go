@@ -773,17 +773,6 @@ func TestStubs(t *testing.T) {
 		}
 	}
 
-	relations := 0
-	for _, err := range repo.IterRelations() {
-		if err != nil {
-			t.Errorf("IterRelations: %v", err)
-		}
-		relations++
-	}
-	if relations != 0 {
-		t.Errorf("got %d relations, want none", relations)
-	}
-
 	for _, rel := range []*osm.Relation{nil, {ID: 42}} {
 		poly, err := repo.RelationPolygon(rel)
 		if !errors.Is(err, osmrepo.ErrNotFound) {

@@ -77,3 +77,40 @@ func (r *Repository) waysQuery() string {
 		`way["building"]["addr:housenumber"]["addr:street"]` + bbox + ";);" +
 		"out body geom asc;"
 }
+
+// relationTypePattern is the Overpass regex for the relation types whose
+// geometry the generator consumes. It mirrors the cases in
+// osmrepo.ClassifyRelation; the two must stay in sync.
+const relationTypePattern = "^(boundary|multipolygon)$"
+
+// relationsQuery selects the geometry relations the generator consumes inside
+// the bbox, then fetches every member way of that relation set with way(r).
+//
+// out body returns the relations with their tags and members; way(r) recurses
+// down the way members of the relation set regardless of role; out body geom
+// returns each member way with its ordered node ids and coordinates. Every
+// selector corresponds to an osmrepo.ClassifyRelation branch: addressable
+// building relations, industrial/quarry areas and protected areas. Boundaries
+// and places (zones) are a later phase.
+func (r *Repository) relationsQuery() string {
+	bbox := r.bboxClause()
+	typeFilter := `["type"~"` + relationTypePattern + `"]`
+	return r.queryPrefix() +
+		"(rel" + typeFilter + `["building"]["addr:housenumber"]["addr:street"]` + bbox + ";" +
+		"rel" + typeFilter + `["landuse"~"^(quarry|industrial)$"]` + bbox + ";" +
+		"rel" + typeFilter + `["boundary"="protected_area"]` + bbox + ";);" +
+		"out body;" +
+		"way(r);" +
+		"out body geom asc;"
+}
+
+// translationsQuery selects the relations that translate an official name into
+// Config.Locale. There is deliberately no bbox: a translation is global, so a
+// geographic restriction would miss translations for names inside the envelope
+// whose relation members lie outside it. The locale is validated in New, so it
+// is safe to embed in the name:<locale> tag key.
+func (r *Repository) translationsQuery() string {
+	return r.queryPrefix() +
+		`rel["type"~"^(associatedStreet|route)$"]["name"]["name:` + r.locale + `"];` +
+		"out tags;"
+}

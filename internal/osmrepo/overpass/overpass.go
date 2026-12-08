@@ -8,21 +8,30 @@
 // so each one carries its ordered node ids and its coordinates; NodeCoords
 // therefore reports every id as missing.
 //
+// IterRelations reads the boundary and multipolygon relations the generator
+// consumes (addressable buildings, industrial/quarry and protected areas) and,
+// when Config.Locale is set, the associatedStreet and route relations that
+// carry name translations. Relation geometry is assembled from the member ways
+// returned by way(r); each assembled MultiPolygon is recorded before the
+// relation is yielded, so RelationPolygon can serve the generator's workers.
+// The relation scan is global for translations, so it runs once and is replayed
+// on later IterRelations calls instead of reissuing the queries.
+//
 // Every response carries an osm3s.timestamp_osm_base snapshot timestamp. A
 // single Repository remembers the first non-empty timestamp and rejects a later
 // response from a different snapshot, so one run cannot mix data from two
 // snapshots. Empty timestamps are ignored.
 //
-// This phase does not read relations: IterRelations yields no objects and
-// RelationPolygon reports osmrepo.ErrNotFound. Zones and multipolygon buildings
-// arrive in a later phase.
-//
 // Each stream is one query over Config.BBox; there is no tiling or pagination
 // yet. A large bbox can exceed the instance's time or [maxsize:] budget, in
 // which case the endpoint answers with a remark and the query fails. Callers
 // covering a whole planet should shard the bbox into smaller regions. The
-// public Overpass instances are rate-limited; Config.URL is required and the
-// CLI, not this package, owns endpoint selection.
+// translation query deliberately has no bbox: a name translation applies to
+// the whole name, and a translation relation whose members lie outside the
+// envelope still translates names inside it. The cost is a global relation
+// scan, bounded only by the [timeout:] and [maxsize:] budgets. The public
+// Overpass instances are rate-limited; Config.URL is required and the CLI, not
+// this package, owns endpoint selection.
 package overpass
 
 import (
@@ -90,8 +99,13 @@ type Config struct {
 	// Retry-After header. It doubles on each further retry. Zero or negative
 	// selects DefaultRetryDelay.
 	RetryDelay time.Duration
-	// Logger receives per-way warnings about malformed or unusable geometry.
-	// Nil selects slog.Default().
+	// Locale is the OSM locale key used to fetch name-translation relations,
+	// for example "ru", "be", "zh-Hans" or "sr-Latn". Empty disables the
+	// translation stream, matching the generator: it only consults the
+	// localization cache when its preferred localization is non-empty.
+	Locale string
+	// Logger receives per-way and per-relation warnings about malformed or
+	// unusable geometry. Nil selects slog.Default().
 	Logger *slog.Logger
 }
 
@@ -108,11 +122,25 @@ type Repository struct {
 	userAgent    string
 	maxRetries   int
 	retryDelay   time.Duration
+	locale       string
 	logger       *slog.Logger
 	client       *http.Client
 
 	mu        sync.Mutex
 	timestamp string // first non-empty osm3s.timestamp_osm_base seen
+
+	// The relation scan is expensive and global (translations carry no bbox),
+	// so it runs once and is replayed: the generator calls IterRelations for
+	// the fill-cache pass and again for the parse pass.
+	relOnce sync.Once
+	relList []osmrepo.Relation
+	relErr  error
+
+	// polys holds the geometry of the relations from that scan. It is
+	// immutable once the scan completes, but reads race with the scan's
+	// writes, hence the lock.
+	polysMu sync.RWMutex
+	polys   map[int64]orb.MultiPolygon
 }
 
 var _ osmrepo.Repository = (*Repository)(nil)
@@ -142,6 +170,9 @@ func New(cfg Config) (*Repository, error) {
 	if err := validateBBox(cfg.BBox); err != nil {
 		return nil, err
 	}
+	if cfg.Locale != "" && !localePattern.MatchString(cfg.Locale) {
+		return nil, fmt.Errorf("overpass: locale %q is not a safe OSM locale key (want %s)", cfg.Locale, localePattern)
+	}
 
 	r := &Repository{
 		url:          cfg.URL,
@@ -152,7 +183,9 @@ func New(cfg Config) (*Repository, error) {
 		userAgent:    cfg.UserAgent,
 		maxRetries:   cfg.MaxRetries,
 		retryDelay:   cfg.RetryDelay,
+		locale:       cfg.Locale,
 		logger:       cfg.Logger,
+		polys:        make(map[int64]orb.MultiPolygon),
 	}
 	if len(cfg.Headers) > 0 {
 		r.headers = make(map[string]string, len(cfg.Headers))

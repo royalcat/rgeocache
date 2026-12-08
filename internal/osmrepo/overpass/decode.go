@@ -7,22 +7,30 @@ import (
 	"iter"
 	"sort"
 
-	"github.com/paulmach/orb"
 	"github.com/paulmach/osm"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
-// element is the subset of an Overpass JSON element this phase consumes. A
-// node carries lat/lon; a way carries its node ids and, because every way query
-// asks for geometry, one lat/lon pair per node.
+// element is the subset of an Overpass JSON element this package consumes. A
+// node carries lat/lon; a way or relation carries tags; a way carries its node
+// ids and, because every way query asks for geometry, one lat/lon pair per
+// node; a relation carries its members.
 type element struct {
 	Type     string            `json:"type"`
 	ID       int64             `json:"id"`
 	Lat      float64           `json:"lat"`
 	Lon      float64           `json:"lon"`
 	Nodes    []int64           `json:"nodes"`
+	Members  []elementMember   `json:"members"`
 	Geometry []geometryPoint   `json:"geometry"`
 	Tags     map[string]string `json:"tags"`
+}
+
+// elementMember is one member of a relation element.
+type elementMember struct {
+	Type string `json:"type"`
+	Ref  int64  `json:"ref"`
+	Role string `json:"role"`
 }
 
 // geometryPoint is one coordinate of a way's geometry.
@@ -102,17 +110,6 @@ func (r *Repository) IterWays() iter.Seq2[osmrepo.Way, error] {
 			}
 		}
 	}
-}
-
-// IterRelations yields no objects: relations are not read in this phase.
-func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
-	return func(_ func(osmrepo.Relation, error) bool) {}
-}
-
-// RelationPolygon reports osmrepo.ErrNotFound: relations are not read in this
-// phase, so no geometry is recorded.
-func (r *Repository) RelationPolygon(_ *osm.Relation) (orb.MultiPolygon, error) {
-	return nil, osmrepo.ErrNotFound
 }
 
 // decodeElement decodes one raw Overpass element.
