@@ -1,0 +1,341 @@
+// Package postpass implements osmrepo.Source on top of a Postpass
+// (https://postpass.geofabrik.de) SQL endpoint.
+//
+// Phase 1 serves address nodes only: IterNodes and GetNode read
+// postpass_point, while IterWays and IterRelations report
+// osmrepo.ErrUnsupported until their phases land.
+//
+// Every response carries a replication timestamp in postpass_properties. A
+// single Repository remembers the first non-empty timestamp and rejects later
+// responses from a different replication state, so one run cannot mix data
+// from two snapshots. Empty timestamps are ignored.
+package postpass
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"iter"
+	"math"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/paulmach/orb"
+	"github.com/paulmach/osm"
+	"github.com/royalcat/rgeocache/internal/osmrepo"
+)
+
+// Defaults applied by New when a Config field is zero.
+const (
+	DefaultURL        = "https://postpass.geofabrik.de/api/interpreter"
+	DefaultPageSize   = 1000
+	MaxPageSize       = 5000
+	DefaultTimeout    = 2 * time.Minute
+	DefaultUserAgent  = "rgeocache/1.0 (+https://github.com/royalcat/rgeocache)"
+	DefaultMaxRetries = 3
+	DefaultRetryDelay = time.Second
+)
+
+// maxErrorBody is how much of an HTTP error body is kept in an error message.
+const maxErrorBody = 512
+
+// Config configures a Postpass repository.
+type Config struct {
+	// URL is the Postpass interpreter endpoint. Empty selects DefaultURL.
+	URL string
+	// BBox is the required geographic envelope to read. The generator still
+	// applies its own filters; this only bounds the SQL scan.
+	BBox orb.Bound
+	// PageSize is the number of rows fetched per query. Zero selects
+	// DefaultPageSize; the value is clamped to 1..MaxPageSize.
+	PageSize int
+	// Timeout bounds one HTTP request. Zero selects DefaultTimeout.
+	Timeout time.Duration
+	// UserAgent is sent with every request. Empty selects DefaultUserAgent.
+	UserAgent string
+	// MaxRetries is how many times a retryable response is retried. Zero
+	// selects DefaultMaxRetries.
+	MaxRetries int
+	// RetryDelay is the wait between attempts when the server sends no
+	// Retry-After header. Zero selects DefaultRetryDelay.
+	RetryDelay time.Duration
+}
+
+// Repository is an osmrepo.Source backed by a Postpass SQL endpoint.
+type Repository struct {
+	url        string
+	bbox       orb.Bound
+	pageSize   int
+	timeout    time.Duration
+	userAgent  string
+	maxRetries int
+	retryDelay time.Duration
+	client     *http.Client
+
+	mu        sync.Mutex
+	timestamp string // first non-empty replication timestamp seen
+}
+
+var (
+	_ osmrepo.Source         = (*Repository)(nil)
+	_ osmrepo.NodeSource     = (*Repository)(nil)
+	_ osmrepo.MetadataSource = (*Repository)(nil)
+)
+
+// response is the Postpass answer envelope returned with options[geojson]=false.
+type response struct {
+	PostpassProperties postpassProperties `json:"postpass_properties"`
+	Result             []json.RawMessage  `json:"result"`
+}
+
+type postpassProperties struct {
+	Timestamp string `json:"timestamp"`
+}
+
+// New validates cfg, fills in defaults and builds the HTTP repository.
+func New(cfg Config) (*Repository, error) {
+	if err := validateBBox(cfg.BBox); err != nil {
+		return nil, err
+	}
+
+	r := &Repository{
+		url:        cfg.URL,
+		bbox:       cfg.BBox,
+		pageSize:   cfg.PageSize,
+		timeout:    cfg.Timeout,
+		userAgent:  cfg.UserAgent,
+		maxRetries: cfg.MaxRetries,
+		retryDelay: cfg.RetryDelay,
+	}
+	if r.url == "" {
+		r.url = DefaultURL
+	}
+	u, err := url.Parse(r.url)
+	if err != nil {
+		return nil, fmt.Errorf("postpass: parse URL: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("postpass: URL %q must be an absolute http(s) URL", r.url)
+	}
+	if r.pageSize <= 0 {
+		r.pageSize = DefaultPageSize
+	}
+	if r.pageSize > MaxPageSize {
+		r.pageSize = MaxPageSize
+	}
+	if r.timeout <= 0 {
+		r.timeout = DefaultTimeout
+	}
+	if r.userAgent == "" {
+		r.userAgent = DefaultUserAgent
+	}
+	if r.maxRetries <= 0 {
+		r.maxRetries = DefaultMaxRetries
+	}
+	if r.retryDelay <= 0 {
+		r.retryDelay = DefaultRetryDelay
+	}
+	r.client = &http.Client{Timeout: r.timeout}
+
+	return r, nil
+}
+
+func validateBBox(b orb.Bound) error {
+	for _, c := range []struct {
+		name  string
+		value float64
+	}{
+		{"min lon", b.Min.X()},
+		{"min lat", b.Min.Y()},
+		{"max lon", b.Max.X()},
+		{"max lat", b.Max.Y()},
+	} {
+		if math.IsNaN(c.value) || math.IsInf(c.value, 0) {
+			return fmt.Errorf("postpass: bbox %s is not finite", c.name)
+		}
+	}
+	if !(b.Min.X() < b.Max.X()) {
+		return fmt.Errorf("postpass: bbox min lon %v must be less than max lon %v", b.Min.X(), b.Max.X())
+	}
+	if !(b.Min.Y() < b.Max.Y()) {
+		return fmt.Errorf("postpass: bbox min lat %v must be less than max lat %v", b.Min.Y(), b.Max.Y())
+	}
+	return nil
+}
+
+// IterWays is not implemented in phase 1.
+func (r *Repository) IterWays() iter.Seq2[*osm.Way, error] {
+	return func(yield func(*osm.Way, error) bool) {
+		yield(nil, osmrepo.ErrUnsupported)
+	}
+}
+
+// IterRelations is not implemented in phase 1.
+func (r *Repository) IterRelations() iter.Seq2[*osm.Relation, error] {
+	return func(yield func(*osm.Relation, error) bool) {
+		yield(nil, osmrepo.ErrUnsupported)
+	}
+}
+
+// CountNodes always returns 0; Postpass does not expose a cheap count and the
+// generator only uses counts for progress.
+func (r *Repository) CountNodes() int64 { return 0 }
+
+// CountWays always returns 0; see CountNodes.
+func (r *Repository) CountWays() int64 { return 0 }
+
+// CountRelations always returns 0; see CountNodes.
+func (r *Repository) CountRelations() int64 { return 0 }
+
+// Close releases idle HTTP connections.
+func (r *Repository) Close() error {
+	r.client.CloseIdleConnections()
+	return nil
+}
+
+// Metadata implements osmrepo.MetadataSource. The timestamp is the first
+// replication timestamp seen, parsed as RFC3339 when possible.
+func (r *Repository) Metadata() osmrepo.Metadata {
+	r.mu.Lock()
+	ts := r.timestamp
+	r.mu.Unlock()
+
+	md := osmrepo.Metadata{Source: "postpass"}
+	if t, err := time.Parse(time.RFC3339, ts); err == nil {
+		md.DateCreated = t
+	}
+	return md
+}
+
+// syncTimestamp pins the repository to the first non-empty replication
+// timestamp and rejects a later response from a different snapshot.
+func (r *Repository) syncTimestamp(ts string) error {
+	if ts == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.timestamp == "" {
+		r.timestamp = ts
+		return nil
+	}
+	if r.timestamp != ts {
+		return fmt.Errorf("postpass: replication timestamp changed from %q to %q", r.timestamp, ts)
+	}
+	return nil
+}
+
+// query posts sql to the endpoint and returns the raw result rows.
+func (r *Repository) query(ctx context.Context, sql string) ([]json.RawMessage, error) {
+	form := url.Values{
+		"data":             {sql},
+		"options[geojson]": {"false"},
+	}
+	body := form.Encode()
+
+	var lastErr error
+	var delay time.Duration
+	for attempt := 0; attempt <= r.maxRetries; attempt++ {
+		if delay > 0 {
+			if err := sleepContext(ctx, delay); err != nil {
+				return nil, err
+			}
+		}
+
+		rows, retry, wait, err := r.queryOnce(ctx, body)
+		if err == nil {
+			return rows, nil
+		}
+		lastErr = err
+		if !retry {
+			return nil, err
+		}
+		delay = wait
+	}
+	return nil, fmt.Errorf("postpass: query failed after %d attempts: %w", r.maxRetries+1, lastErr)
+}
+
+// queryOnce performs one HTTP attempt. retry reports whether the response is
+// transient (429 or 5xx); wait is the delay requested by Retry-After.
+func (r *Repository) queryOnce(ctx context.Context, body string) (rows []json.RawMessage, retry bool, wait time.Duration, err error) {
+	reqCtx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, r.url, strings.NewReader(body))
+	if err != nil {
+		return nil, false, 0, fmt.Errorf("postpass: build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", r.userAgent)
+
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return nil, false, 0, fmt.Errorf("postpass: request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, false, 0, fmt.Errorf("postpass: read response: %w", err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		retry = resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		if retry {
+			wait = r.retryDelay
+			if d, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok {
+				wait = d
+			}
+		}
+		return nil, retry, wait, fmt.Errorf("postpass: HTTP %s: %s", resp.Status, truncateBody(respBody))
+	}
+
+	var env response
+	if err := json.Unmarshal(respBody, &env); err != nil {
+		return nil, false, 0, fmt.Errorf("postpass: decode response: %w (body %s)", err, truncateBody(respBody))
+	}
+	if err := r.syncTimestamp(env.PostpassProperties.Timestamp); err != nil {
+		return nil, false, 0, err
+	}
+	return env.Result, false, 0, nil
+}
+
+// parseRetryAfter reads a Retry-After value expressed in seconds. The second
+// result is false for HTTP-date, malformed and negative values, which fall
+// back to the configured retry delay.
+func parseRetryAfter(value string) (time.Duration, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, false
+	}
+	secs, err := strconv.Atoi(value)
+	if err != nil || secs < 0 {
+		return 0, false
+	}
+	return time.Duration(secs) * time.Second, true
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func truncateBody(body []byte) string {
+	s := strings.TrimSpace(string(body))
+	if len(s) > maxErrorBody {
+		return s[:maxErrorBody] + "..."
+	}
+	return s
+}
