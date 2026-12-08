@@ -229,12 +229,24 @@ func TestIterRelationsGeometryAndLocalization(t *testing.T) {
 	for _, want := range []string{
 		"FROM postpass_polygon p",
 		"p.osm_type = 'R'",
-		"p.tags->>'admin_level' IN ('2','4')",
-		"p.tags->>'place' IN ('city','town','village','hamlet','isolated_dwelling','farm')",
-		"p.tags->>'landuse' IN ('quarry','industrial')",
-		"p.tags->>'boundary' = 'protected_area'",
-		"p.tags ? 'building' AND p.tags ? 'addr:housenumber' AND p.tags ? 'addr:street'",
-		"ST_MakeEnvelope(-10,-5,10,5,4326)",
+		// The area case clips the fillable relations, the ELSE branch keeps
+		// the full geometry for admin/place/building relations.
+		"CASE WHEN p.tags->>'landuse' IN ('quarry','industrial')",
+		"THEN ST_CollectionExtract(ST_Intersection(p.geom, ST_MakeEnvelope(-10,-5,10,5,4326)), 3)",
+		"ELSE p.geom",
+		"END), 'base64') AS geom",
+		// The category filters are unchanged by the clipping CASE.
+		"  AND (\n" +
+			"        p.tags->>'admin_level' IN ('2','4')\n" +
+			"     OR p.tags->>'place' IN ('city','town','village','hamlet','isolated_dwelling','farm')\n" +
+			"     OR p.tags->>'landuse' IN ('quarry','industrial')\n" +
+			"     OR p.tags->>'boundary' = 'protected_area'\n" +
+			"     OR (p.tags ? 'building' AND p.tags ? 'addr:housenumber' AND p.tags ? 'addr:street')\n" +
+			"  )\n",
+		// The bbox is exact: && keeps the GiST index bound, ST_Intersects
+		// drops a bbox overlap that does not intersect the envelope.
+		"p.geom && ST_MakeEnvelope(-10,-5,10,5,4326)",
+		"ST_Intersects(p.geom, ST_MakeEnvelope(-10,-5,10,5,4326))",
 		"p.osm_id > 0",
 		"ORDER BY p.osm_id",
 		"LIMIT 1000",
@@ -377,6 +389,65 @@ func TestIterRelationsAreaAndBuildingRelations(t *testing.T) {
 		if !stored.Equal(tc.poly) {
 			t.Errorf("relation %d polygon = %v, want %v", tc.id, stored, tc.poly)
 		}
+	}
+}
+
+func TestIterRelationsClipsAreaGeometry(t *testing.T) {
+	// The endpoint clips quarry/industrial/protected-area geometry to the
+	// query envelope with ST_CollectionExtract(ST_Intersection(...), 3), so
+	// the stored polygon is the clipped one and the generator's Poisson fill
+	// can only scatter points inside the bbox.
+	clipped := orb.MultiPolygon{
+		{{{0, 0}, {1, 0}, {1, 1}, {0, 1}, {0, 0}}},
+	}
+	// Admin and place relations are not clipped: the border trees need the
+	// full polygon, so a geometry outside the bbox is stored unchanged.
+	full := orb.MultiPolygon{
+		{{{20, 20}, {30, 20}, {30, 30}, {20, 30}, {20, 20}}},
+	}
+
+	rows := []string{
+		geometryRelationRow(t, 20, map[string]string{"landuse": "industrial", "name": "Factory"}, clipped),
+		geometryRelationRow(t, 21, map[string]string{"boundary": "protected_area", "name": "Reserve"}, clipped),
+		// An area that only grazes the envelope has no polygon after the
+		// clip: ST_CollectionExtract returns an empty geometry, which the
+		// decoder treats like any other unusable polygon and skips.
+		geometryRelationRow(t, 22, map[string]string{"landuse": "quarry", "name": "Quarry"}, orb.MultiPolygon{}),
+		geometryRelationRow(t, 23, map[string]string{
+			"type": "boundary", "boundary": "administrative", "admin_level": "4", "name": "Region",
+		}, full),
+	}
+
+	srv, _ := serveRelations(t, func(kind string, page int, sql string) []string {
+		if kind != "geometry" {
+			t.Errorf("unexpected %s query", kind)
+			return nil
+		}
+		if page > 1 {
+			return nil
+		}
+		return rows
+	})
+
+	repo, logs := newRelationRepository(t, srv.URL, nil)
+	rels := collectRelations(t, repo)
+	if got, want := relationIDs(rels), []osm.RelationID{20, 21, 23}; !slices.Equal(got, want) {
+		t.Fatalf("relation ids = %v, want %v (the empty clipped area is skipped)", got, want)
+	}
+
+	for i, want := range []orb.MultiPolygon{clipped, clipped, full} {
+		stored, ok := repo.RelationPolygon(rels[i])
+		if !ok {
+			t.Errorf("relation %d has no stored polygon", rels[i].ID)
+			continue
+		}
+		if !stored.Equal(want) {
+			t.Errorf("relation %d polygon = %v, want %v", rels[i].ID, stored, want)
+		}
+	}
+
+	if logText := logs.String(); !strings.Contains(logText, "id=22") || !strings.Contains(logText, "skipping relation") {
+		t.Errorf("missing skip warning for the empty clipped area:\n%s", logText)
 	}
 }
 

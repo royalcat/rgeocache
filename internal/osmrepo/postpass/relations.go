@@ -33,13 +33,35 @@ var localePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // countries and regions (admin_level 2/4), settlements, industrial/quarry
 // areas, protected areas and addressable building relations. The generator
 // applies its own finer filters, so a row is only a candidate here.
+//
+// The bbox is exact, not a scan hint: a bounding-box overlap alone would let a
+// relation whose polygon spans the antimeridian (Alaskan protected areas, for
+// instance) pass even though its geometry is on the other side of the planet.
+// ST_Intersects is the exact filter; the && operator stays first so the GiST
+// index bounds the rows before the exact test runs.
+//
+// Only the fillable area relations are clipped to the envelope. Their polygon
+// drives the generator's Poisson area fill, which samples the polygon's
+// bounding box and keeps the points inside it, so an unclipped area that
+// merely touches the bbox would scatter points across the whole world. Admin
+// and place boundaries keep their full geometry because the border trees need
+// the whole polygon, and building relations keep theirs because the generator
+// only uses their centroid. The CASE returns the same column the query would
+// have returned without clipping; it is still WKB/base64 encoded.
 func (r *Repository) relationGeometrySQL(last int64) string {
+	env := envelopeExpr(r.bbox)
 	return "SELECT p.osm_id AS id,\n" +
 		"       p.tags AS tags,\n" +
-		"       encode(ST_AsBinary(p.geom), 'base64') AS geom\n" +
+		"       encode(ST_AsBinary(\n" +
+		"         CASE WHEN p.tags->>'landuse' IN ('quarry','industrial')\n" +
+		"                   OR p.tags->>'boundary' = 'protected_area'\n" +
+		"              THEN ST_CollectionExtract(ST_Intersection(p.geom, " + env + "), 3)\n" +
+		"              ELSE p.geom\n" +
+		"         END), 'base64') AS geom\n" +
 		"FROM postpass_polygon p\n" +
 		"WHERE p.osm_type = 'R'\n" +
-		"  AND p.geom && " + envelopeExpr(r.bbox) + "\n" +
+		"  AND p.geom && " + env + "\n" +
+		"  AND ST_Intersects(p.geom, " + env + ")\n" +
 		"  AND (\n" +
 		"        p.tags->>'admin_level' IN ('2','4')\n" +
 		"     OR p.tags->>'place' IN ('city','town','village','hamlet','isolated_dwelling','farm')\n" +

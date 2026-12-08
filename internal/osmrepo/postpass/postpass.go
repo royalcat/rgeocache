@@ -62,8 +62,10 @@ const maxErrorBody = 512
 type Config struct {
 	// URL is the Postpass interpreter endpoint. Empty selects DefaultURL.
 	URL string
-	// BBox is the required geographic envelope to read. The generator still
-	// applies its own filters; this only bounds the SQL scan.
+	// BBox is the required geographic envelope to read. Ways and relations
+	// must intersect it (a bounding-box overlap alone is not enough), and
+	// fillable area relations are clipped to it so the area fill cannot scatter
+	// points beyond the envelope. The generator still applies its own filters.
 	BBox orb.Bound
 	// PageSize is the number of rows fetched per query. Zero selects
 	// DefaultPageSize; the value is clamped to 1..MaxPageSize.

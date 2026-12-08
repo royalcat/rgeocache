@@ -30,8 +30,12 @@ const (
 )
 
 // lineWaysSQL selects one page of line ways inside the configured bbox,
-// ordered and keyset-paginated by osm_id.
+// ordered and keyset-paginated by osm_id. The bbox test is exact: && bounds
+// the rows through the GiST index and ST_Intersects drops a way whose bounding
+// box overlaps but whose line does not enter the envelope. A kept way is
+// returned whole, never clipped.
 func (r *Repository) lineWaysSQL(last int64) string {
+	env := envelopeExpr(r.bbox)
 	return "SELECT l.osm_id AS id,\n" +
 		"       w.nodes AS node_ids,\n" +
 		"       w.tags AS tags,\n" +
@@ -41,15 +45,19 @@ func (r *Repository) lineWaysSQL(last int64) string {
 		"WHERE l.osm_type = 'W'\n" +
 		"  AND (w.tags->>'highway' IN (" + cachedHighwayClasses + ")\n" +
 		"       OR w.tags ? 'building')\n" +
-		"  AND l.geom && " + envelopeExpr(r.bbox) + "\n" +
+		"  AND l.geom && " + env + "\n" +
+		"  AND ST_Intersects(l.geom, " + env + ")\n" +
 		"  AND l.osm_id > " + strconv.FormatInt(last, 10) + "\n" +
 		"ORDER BY l.osm_id\n" +
 		"LIMIT " + strconv.Itoa(r.pageSize)
 }
 
 // polygonWaysSQL selects one page of polygon ways inside the configured bbox,
-// ordered and keyset-paginated by osm_id.
+// ordered and keyset-paginated by osm_id. As in lineWaysSQL, && keeps the GiST
+// index bound and ST_Intersects makes the box test exact; the polygon is
+// returned whole.
 func (r *Repository) polygonWaysSQL(last int64) string {
+	env := envelopeExpr(r.bbox)
 	return "SELECT p.osm_id AS id,\n" +
 		"       w.nodes AS node_ids,\n" +
 		"       w.tags AS tags,\n" +
@@ -59,7 +67,8 @@ func (r *Repository) polygonWaysSQL(last int64) string {
 		"WHERE p.osm_type = 'W'\n" +
 		"  AND (w.tags ? 'building'\n" +
 		"       OR w.tags->>'highway' IN (" + cachedHighwayClasses + "))\n" +
-		"  AND p.geom && " + envelopeExpr(r.bbox) + "\n" +
+		"  AND p.geom && " + env + "\n" +
+		"  AND ST_Intersects(p.geom, " + env + ")\n" +
 		"  AND p.osm_id > " + strconv.FormatInt(last, 10) + "\n" +
 		"ORDER BY p.osm_id\n" +
 		"LIMIT " + strconv.Itoa(r.pageSize)
