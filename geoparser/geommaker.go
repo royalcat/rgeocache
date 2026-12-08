@@ -5,7 +5,29 @@ import (
 
 	"github.com/paulmach/orb"
 	"github.com/paulmach/osm"
+	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
+
+// getWay returns a member way from repositories that support id lookups.
+func (f *GeoGen) getWay(id osm.WayID) (*osm.Way, error) {
+	source, ok := f.repo.(osmrepo.WaySource)
+	if !ok {
+		return nil, osmrepo.ErrUnsupported
+	}
+	return source.GetWay(id)
+}
+
+// relationPolygon returns the geometry of a relation. Repositories that can
+// render it themselves (a prepared export, for instance) provide it directly;
+// otherwise it is assembled from the member ways.
+func (f *GeoGen) relationPolygon(rel *osm.Relation) (orb.MultiPolygon, error) {
+	if source, ok := f.repo.(osmrepo.RelationPolygonSource); ok {
+		if poly, ok := source.RelationPolygon(rel); ok {
+			return poly, nil
+		}
+	}
+	return f.buildPolygon(rel.Members)
+}
 
 func (f *GeoGen) makeLineString(nodes osm.WayNodes) orb.LineString {
 	scratch := getNodeScratch()
@@ -39,7 +61,7 @@ func (f *GeoGen) buildPolygon(members osm.Members) (orb.MultiPolygon, error) {
 			outerCount++
 		}
 
-		way, err := f.osmdb.GetWay(osm.WayID(m.Ref))
+		way, err := f.getWay(osm.WayID(m.Ref))
 		if err != nil || len(way.Nodes) == 0 {
 			// we have the way but none the the node members
 			continue

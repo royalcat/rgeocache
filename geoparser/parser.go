@@ -362,7 +362,7 @@ func (f *GeoGen) parseRelationBuilding(rel *osm.Relation) []geoPoint {
 	points := []geoPoint{}
 
 	if rel.Tags.Find("type") == "multipolygon" {
-		mpoly, err := f.buildPolygon(rel.Members)
+		mpoly, err := f.relationPolygon(rel)
 		if err != nil {
 			slog.Error("Error building polygon", "error", err.Error())
 			return points
@@ -398,7 +398,7 @@ func (f *GeoGen) parseRelationHighway(rel *osm.Relation) []parseItem {
 			continue
 		}
 
-		way, err := f.osmdb.GetWay(osm.WayID(m.Ref))
+		way, err := f.getWay(osm.WayID(m.Ref))
 		if err != nil {
 			f.log.Error("Error getting way", "id", m.Ref, "error", err.Error())
 			continue
@@ -431,7 +431,7 @@ func (f *GeoGen) parseRelationArea(rel *osm.Relation, weight uint8) []geoPoint {
 		return []geoPoint{}
 	}
 
-	poly, err := f.buildPolygon(rel.Members)
+	poly, err := f.relationPolygon(rel)
 	if err != nil {
 		log.Error("Error building polygon", "error", err.Error())
 		return []geoPoint{}
@@ -475,7 +475,7 @@ func (f *GeoGen) parseRelationZone(rel *osm.Relation, fn string) *geomodel.Zone 
 		return nil
 	}
 
-	poly, err := f.buildPolygon(rel.Members)
+	poly, err := f.relationPolygon(rel)
 	if err != nil {
 		log.Error("Error building polygon", "error", err.Error())
 		return nil

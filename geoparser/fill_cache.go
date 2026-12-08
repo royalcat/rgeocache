@@ -5,7 +5,7 @@ import (
 	"sync"
 
 	"github.com/paulmach/osm"
-	"github.com/royalcat/osmpbfdb"
+	"github.com/royalcat/rgeocache/internal/osmrepo"
 	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/sourcegraph/conc/pool"
 )
@@ -23,13 +23,13 @@ func (f *GeoGen) sequencerWindow() int {
 }
 
 func (f *GeoGen) fillRelCache(parse *progress.Stage) error {
-	stage := parse.Counter("relations cache", f.osmdb.CountRelations(), progress.Count)
+	stage := parse.Counter("relations cache", f.repo.CountRelations(), progress.Count)
 	defer stage.Done()
 
 	seq := newSequencer(f.sequencerWindow(), f.applyRelCache)
 	workers := pool.New().WithMaxGoroutines(f.config.Threads)
 
-	for rel, err := range iterWithProgress(f.osmdb.IterRelations(), stage) {
+	for rel, err := range iterWithProgress(f.repo.IterRelations(), stage) {
 		if err != nil {
 			workers.Wait()
 			return err
@@ -79,13 +79,13 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem, parse *prog
 	// and ways afterwards turns every way-node lookup into a block decode
 	// (measured ~14x slower on the post-CIS input).
 	nodesWays := iterConcurrently(
-		castIterToObject(f.osmdb.IterNodes()),
-		castIterToObject(f.osmdb.IterWays()),
+		castIterToObject(f.repo.IterNodes()),
+		castIterToObject(f.repo.IterWays()),
 	)
 
 	nodesAndWays := parse.Group("nodes and ways")
-	nodes := nodesAndWays.Counter("nodes", f.osmdb.CountNodes(), progress.Count)
-	ways := nodesAndWays.Counter("ways", f.osmdb.CountWays(), progress.Count)
+	nodes := nodesAndWays.Counter("nodes", f.repo.CountNodes(), progress.Count)
+	ways := nodesAndWays.Counter("ways", f.repo.CountWays(), progress.Count)
 	finishNodesAndWays := func() {
 		nodes.Done()
 		ways.Done()
@@ -158,9 +158,9 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem, parse *prog
 		relSink(kept)
 	})
 	workers = pool.New().WithMaxGoroutines(f.config.Threads)
-	relations := parse.Counter("relations", f.osmdb.CountRelations(), progress.Count)
+	relations := parse.Counter("relations", f.repo.CountRelations(), progress.Count)
 	defer relations.Done()
-	for rel, err := range iterWithProgress(f.osmdb.IterRelations(), relations) {
+	for rel, err := range iterWithProgress(f.repo.IterRelations(), relations) {
 		if err != nil {
 			parseErr = err
 			break
@@ -178,7 +178,7 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem, parse *prog
 		return parseErr
 	}
 
-	if st, ok := f.osmdb.(osmpbfdb.CoordCacheStatser); ok {
+	if st, ok := f.repo.(osmrepo.StatsSource); ok {
 		s := st.CoordCacheStats()
 		f.log.Info("Node coordinate cache",
 			"hits", s.Hits, "probation_hits", s.ProbationHits, "misses", s.Misses,
@@ -186,9 +186,9 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem, parse *prog
 			"entries", s.Entries, "bytes", s.Bytes)
 	}
 
-	f.log.Info("Seen nodes", "seen", f.seenNodes.Load(), "index", f.osmdb.CountNodes())
-	f.log.Info("Seen ways", "seen", f.seenWays.Load(), "index", f.osmdb.CountWays())
-	f.log.Info("Seen relations", "seen", f.seenRelations.Load(), "index", f.osmdb.CountRelations())
+	f.log.Info("Seen nodes", "seen", f.seenNodes.Load(), "index", f.repo.CountNodes())
+	f.log.Info("Seen ways", "seen", f.seenWays.Load(), "index", f.repo.CountWays())
+	f.log.Info("Seen relations", "seen", f.seenRelations.Load(), "index", f.repo.CountRelations())
 	f.log.Info("Duplicate way parse", "duplicates", f.parsedWaysDupes.Load())
 	f.log.Info("Duplicate relation parse", "duplicates", f.parsedRelationsDupes.Load())
 

@@ -69,7 +69,7 @@ func (f *GeoGen) cacheRelBorder(rel *osm.Relation, kind relCacheKind) relCacheRe
 		return relCacheResult{}
 	}
 
-	mpoly, err := f.buildPolygon(rel.Members)
+	mpoly, err := f.relationPolygon(rel)
 	if err != nil {
 		log.Error("Error building polygon", "error", err.Error())
 		return relCacheResult{}

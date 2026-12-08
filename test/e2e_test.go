@@ -16,6 +16,7 @@ import (
 	"github.com/royalcat/rgeocache/fgeocode"
 	"github.com/royalcat/rgeocache/geocoder"
 	"github.com/royalcat/rgeocache/geoparser"
+	"github.com/royalcat/rgeocache/internal/osmrepo/pbf"
 	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/thejerf/slogassert"
 	"golang.org/x/exp/mmap"
@@ -75,7 +76,7 @@ func TestLondon(t *testing.T) {
 
 	config := geoparser.ConfigDefault()
 	config.Progress = progressTracker
-	gg, err := geoparser.NewGeoGen(osmdb, config)
+	gg, err := geoparser.NewGeoGen(pbf.New(osmdb), config)
 	if err != nil {
 		t.Fatal(err)
 	}

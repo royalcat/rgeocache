@@ -12,11 +12,11 @@ import (
 	"unique"
 
 	"github.com/puzpuzpuz/xsync/v3"
-	"github.com/royalcat/osmpbfdb"
 	cachemodel "github.com/royalcat/rgeocache/cachesaver/model"
 	"github.com/royalcat/rgeocache/geomodel"
 	"github.com/royalcat/rgeocache/internal/bordertree"
 	"github.com/royalcat/rgeocache/internal/idset"
+	"github.com/royalcat/rgeocache/internal/osmrepo"
 	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/royalcat/rgeocache/internal/spool"
 	"github.com/royalcat/rgeocache/internal/strtab"
@@ -24,7 +24,7 @@ import (
 )
 
 type GeoGen struct {
-	osmdb  osmpbfdb.OsmDB
+	repo   osmrepo.Source
 	config Config
 
 	placeIndex  *bordertree.BorderTree[string]
@@ -52,9 +52,9 @@ type GeoGen struct {
 	log *slog.Logger
 }
 
-func NewGeoGen(db osmpbfdb.OsmDB, config Config) (*GeoGen, error) {
+func NewGeoGen(repo osmrepo.Source, config Config) (*GeoGen, error) {
 	return &GeoGen{
-		osmdb:  db,
+		repo:   repo,
 		config: config,
 
 		placeIndex:        bordertree.NewBorderTreeWithSelection[string](bordertree.Largest),

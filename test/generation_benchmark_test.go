@@ -8,6 +8,7 @@ import (
 
 	"github.com/royalcat/osmpbfdb"
 	"github.com/royalcat/rgeocache/geoparser"
+	"github.com/royalcat/rgeocache/internal/osmrepo/pbf"
 	"github.com/thejerf/slogassert"
 	"golang.org/x/exp/mmap"
 )
@@ -40,7 +41,7 @@ func BenchmarkGenerationLondon(b *testing.B) {
 			b.Fatal(err)
 		}
 
-		gg, err := geoparser.NewGeoGen(osmdb, geoparser.ConfigDefault())
+		gg, err := geoparser.NewGeoGen(pbf.New(osmdb), geoparser.ConfigDefault())
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -86,7 +87,7 @@ func BenchmarkGenerationGreatBritan(b *testing.B) {
 			b.Fatal(err)
 		}
 
-		gg, err := geoparser.NewGeoGen(osmdb, geoparser.ConfigDefault())
+		gg, err := geoparser.NewGeoGen(pbf.New(osmdb), geoparser.ConfigDefault())
 		if err != nil {
 			b.Fatal(err)
 		}

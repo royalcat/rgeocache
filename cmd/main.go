@@ -26,6 +26,7 @@ import (
 	"github.com/royalcat/rgeocache/geocoder"
 	"github.com/royalcat/rgeocache/geoparser"
 	"github.com/royalcat/rgeocache/internal/diskcheck"
+	"github.com/royalcat/rgeocache/internal/osmrepo/pbf"
 	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/royalcat/rgeocache/internal/stats"
 	"github.com/royalcat/rgeocache/internal/telemetry"
@@ -418,7 +419,7 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 	}
 	config.DateCreated = dateCreated
 
-	geoGen, err := geoparser.NewGeoGen(osmdb, config)
+	geoGen, err := geoparser.NewGeoGen(pbf.New(osmdb), config)
 	if err != nil {
 		return fmt.Errorf("error creating geoGen: %w", err)
 	}

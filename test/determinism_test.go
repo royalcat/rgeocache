@@ -11,6 +11,7 @@ import (
 
 	"github.com/royalcat/osmpbfdb"
 	"github.com/royalcat/rgeocache/geoparser"
+	"github.com/royalcat/rgeocache/internal/osmrepo/pbf"
 	"golang.org/x/exp/mmap"
 )
 
@@ -49,7 +50,7 @@ func TestGenerationIsDeterministic(t *testing.T) {
 		config := geoparser.ConfigDefault()
 		config.Threads = threads
 		config.DateCreated = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-		gg, err := geoparser.NewGeoGen(osmdb, config)
+		gg, err := geoparser.NewGeoGen(pbf.New(osmdb), config)
 		if err != nil {
 			t.Fatal(err)
 		}
