@@ -2,10 +2,13 @@ package overpass
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"iter"
 	"regexp"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/paulmach/orb"
 	"github.com/paulmach/osm"
@@ -18,9 +21,10 @@ import (
 var localePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // IterRelations implements osmrepo.Repository. It yields the classified
-// geometry relations the generator consumes and, when Config.Locale is set,
-// the name-translation relations, ascending by relation id and at most once
-// per id.
+// geometry relations the generator consumes, the admin and place relations
+// discovered around the bbox, and, when Config.Locale is set, the
+// name-translation relations, ascending by relation id and at most once per
+// id.
 //
 // The geometry of every geometry relation is recorded before the relation is
 // yielded, so RelationPolygon can serve the workers that consume it. A single
@@ -92,10 +96,14 @@ func (r *Repository) relationScan() ([]osmrepo.Relation, error) {
 	return r.relList, r.relErr
 }
 
-// loadRelations reads the geometry and translation relations and merges them
-// into one id-ordered slice.
+// loadRelations reads the geometry, zone and translation relations and merges
+// them into one id-ordered slice.
 func (r *Repository) loadRelations(ctx context.Context) ([]osmrepo.Relation, error) {
 	geometry, err := r.loadGeometryRelations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	zones, err := r.loadZoneRelations(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +111,7 @@ func (r *Repository) loadRelations(ctx context.Context) ([]osmrepo.Relation, err
 	if err != nil {
 		return nil, err
 	}
-	return mergeRelations(geometry, translations), nil
+	return mergeRelations(mergeRelations(geometry, zones), translations), nil
 }
 
 // loadGeometryRelations reads the geometry relations and assembles and records
@@ -116,24 +124,9 @@ func (r *Repository) loadGeometryRelations(ctx context.Context) ([]osmrepo.Relat
 		return nil, err
 	}
 
-	ways := make(relationWays)
-	var candidates []*osm.Relation
-
-	for i, raw := range elements {
-		el, err := decodeElement(raw)
-		if err != nil {
-			return nil, fmt.Errorf("overpass: decode element %d: %w", i, err)
-		}
-		switch el.Type {
-		case "way":
-			way, ok := r.decodeGeometryWay(el)
-			if !ok {
-				continue
-			}
-			ways[way.ID] = way
-		case "relation":
-			candidates = append(candidates, decodeRelationElement(el))
-		}
+	ways, candidates, err := r.decodeRelationResponse(elements)
+	if err != nil {
+		return nil, err
 	}
 
 	relations := make([]osmrepo.Relation, 0, len(candidates))
@@ -148,13 +141,140 @@ func (r *Repository) loadGeometryRelations(ctx context.Context) ([]osmrepo.Relat
 		if !ok {
 			continue
 		}
-		r.polysMu.Lock()
-		r.polys[int64(rel.ID)] = poly
-		r.polysMu.Unlock()
+		r.storePolygon(rel.ID, poly)
 
 		relations = append(relations, osmrepo.Relation{Object: rel, Kinds: kinds})
 	}
 	return relations, nil
+}
+
+// loadZoneRelations discovers the admin and place zone relations around the
+// bbox and assembles and records the polygon of each one. Zone discovery is
+// separate from the bbox geometry query because a zone that contains the bbox
+// may have no member way inside it.
+func (r *Repository) loadZoneRelations(ctx context.Context) ([]osmrepo.Relation, error) {
+	ids, err := r.discoverZoneIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	elements, err := r.query(ctx, r.zoneFetchQuery(ids))
+	if err != nil {
+		return nil, err
+	}
+
+	ways, candidates, err := r.decodeRelationResponse(elements)
+	if err != nil {
+		return nil, err
+	}
+
+	relations := make([]osmrepo.Relation, 0, len(candidates))
+	for _, rel := range candidates {
+		kinds := osmrepo.ClassifyRelation(rel.Tags)
+		// The fetch is by id, so it can serve a relation that stopped
+		// classifying between discovery and fetch. Keep only actual zones.
+		if !kinds.Has(osmrepo.RelationZone) {
+			continue
+		}
+		poly, ok := r.buildRelationPolygon(rel, ways)
+		if !ok {
+			continue
+		}
+		r.storePolygon(rel.ID, poly)
+
+		relations = append(relations, osmrepo.Relation{Object: rel, Kinds: kinds})
+	}
+	return relations, nil
+}
+
+// discoverZoneIDs returns the ids of the admin and place relations that can
+// affect the bbox, ascending and unique.
+//
+// The is_in samples find the zones that contain one of the sample points. The
+// place margin query finds place relations whose boundary may reach into the
+// bbox but whose member ways all lie outside it, which the area index behind
+// is_in may miss. An endpoint that rejects the area._ filter is tolerated: the
+// samples are abandoned with a warning and the place margin query alone
+// determines the place zones. Every other discovery error fails the scan, so a
+// broken endpoint cannot silently drop the zones that affect every point.
+func (r *Repository) discoverZoneIDs(ctx context.Context) ([]int64, error) {
+	ids := make(map[int64]struct{})
+
+	for _, point := range samplePoints(r.bbox, r.zoneGrid) {
+		elements, err := r.query(ctx, r.zoneSampleQuery(point))
+		if err != nil {
+			if isUnsupportedAreaSelect(err) {
+				r.logger.Warn("overpass: is_in area filter is not supported, using the place margin query only for zone discovery",
+					"error", err)
+				break
+			}
+			return nil, fmt.Errorf("overpass: discover zones at %s: %w", formatPoint(point), err)
+		}
+		if err := addRelationIDs(ids, elements); err != nil {
+			return nil, fmt.Errorf("overpass: discover zones at %s: %w", formatPoint(point), err)
+		}
+	}
+
+	// The place margin query runs even when the samples worked: the area
+	// index behind is_in does not necessarily include place relations.
+	elements, err := r.query(ctx, r.zoneMarginQuery())
+	if err != nil {
+		return nil, fmt.Errorf("overpass: discover place zones: %w", err)
+	}
+	if err := addRelationIDs(ids, elements); err != nil {
+		return nil, fmt.Errorf("overpass: discover place zones: %w", err)
+	}
+
+	out := make([]int64, 0, len(ids))
+	for id := range ids {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// addRelationIDs decodes an out ids response and records every relation id.
+// Elements of another type are ignored: out ids over a relation set returns
+// relations, but a tolerant fake endpoint may not.
+func addRelationIDs(set map[int64]struct{}, elements []json.RawMessage) error {
+	for i, raw := range elements {
+		el, err := decodeElement(raw)
+		if err != nil {
+			return fmt.Errorf("overpass: decode element %d: %w", i, err)
+		}
+		if el.Type == "relation" && el.ID > 0 {
+			set[el.ID] = struct{}{}
+		}
+	}
+	return nil
+}
+
+// isUnsupportedAreaSelect reports whether err looks like the endpoint rejected
+// the documented area._ filter in the is_in query rather than failing for
+// another reason.
+//
+// Overpass reports a rejected QL statement as a parse or static error that
+// names the statement, either as an HTTP 400 body or as a remark on an HTTP
+// 200 response; both end up in the error text, so this is a narrow pattern on
+// that text. Anything else, including a timeout, a 5xx or a generic 4xx, is
+// not tolerated: the scan fails instead of silently returning no zones.
+func isUnsupportedAreaSelect(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "area._") {
+		return false
+	}
+	for _, marker := range []string{"parse error", "static error", "syntax error", "unknown type"} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // loadTranslationRelations reads the name-translation relations. It is a no-op
@@ -187,6 +307,41 @@ func (r *Repository) loadTranslationRelations(ctx context.Context) ([]osmrepo.Re
 		relations = append(relations, osmrepo.Relation{Object: rel, Kinds: kinds})
 	}
 	return relations, nil
+}
+
+// decodeRelationResponse splits one relation query response into the member
+// ways and the relation candidates. The response holds the relations first and
+// their member ways after them (out body, then way(r) out body geom), so every
+// element is decoded before any relation is built.
+func (r *Repository) decodeRelationResponse(elements []json.RawMessage) (relationWays, []*osm.Relation, error) {
+	ways := make(relationWays)
+	var candidates []*osm.Relation
+
+	for i, raw := range elements {
+		el, err := decodeElement(raw)
+		if err != nil {
+			return nil, nil, fmt.Errorf("overpass: decode element %d: %w", i, err)
+		}
+		switch el.Type {
+		case "way":
+			way, ok := r.decodeGeometryWay(el)
+			if !ok {
+				continue
+			}
+			ways[way.ID] = way
+		case "relation":
+			candidates = append(candidates, decodeRelationElement(el))
+		}
+	}
+	return ways, candidates, nil
+}
+
+// storePolygon records the assembled geometry of a relation for
+// RelationPolygon.
+func (r *Repository) storePolygon(id osm.RelationID, poly orb.MultiPolygon) {
+	r.polysMu.Lock()
+	r.polys[int64(id)] = poly
+	r.polysMu.Unlock()
 }
 
 // buildRelationPolygon assembles a geometry relation's rings from its member

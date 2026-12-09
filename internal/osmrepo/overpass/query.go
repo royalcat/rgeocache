@@ -54,8 +54,55 @@ func bboxClause(b orb.Bound) string {
 		formatCoord(b.Max.X()) + ")"
 }
 
+// expandBBox grows b by margin degrees on every side and clamps the result to
+// the valid latitude and longitude ranges. It deliberately does not wrap
+// across the antimeridian: a bbox that reaches ±180° loses the part of the
+// margin beyond it, because a wrapped query would be a different region.
+func expandBBox(b orb.Bound, margin float64) orb.Bound {
+	if margin <= 0 {
+		return b
+	}
+	return orb.Bound{
+		Min: orb.Point{
+			clampCoord(b.Min.X()-margin, -180, 180),
+			clampCoord(b.Min.Y()-margin, -90, 90),
+		},
+		Max: orb.Point{
+			clampCoord(b.Max.X()+margin, -180, 180),
+			clampCoord(b.Max.Y()+margin, -90, 90),
+		},
+	}
+}
+
+func clampCoord(v, lo, hi float64) float64 { return min(max(v, lo), hi) }
+
+// formatPoint renders a point as the lat,lon pair is_in expects.
+func formatPoint(p orb.Point) string {
+	return formatCoord(p.Y()) + "," + formatCoord(p.X())
+}
+
 func formatCoord(v float64) string {
 	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+// samplePoints returns the is_in sample points of an n x n grid over b. The
+// grid includes both bbox corners and, for an odd n, the center. n is clamped
+// to 1..MaxZoneSampleGrid; a 1x1 grid is the bbox center.
+func samplePoints(b orb.Bound, n int) []orb.Point {
+	n = min(max(n, 1), MaxZoneSampleGrid)
+	if n == 1 {
+		return []orb.Point{b.Center()}
+	}
+
+	points := make([]orb.Point, 0, n*n)
+	for i := range n {
+		lat := b.Min.Y() + (b.Max.Y()-b.Min.Y())*float64(i)/float64(n-1)
+		for j := range n {
+			lon := b.Min.X() + (b.Max.X()-b.Min.X())*float64(j)/float64(n-1)
+			points = append(points, orb.Point{lon, lat})
+		}
+	}
+	return points
 }
 
 // addressNodesQuery selects the addressable nodes inside the bbox.
@@ -83,6 +130,19 @@ func (r *Repository) waysQuery() string {
 // osmrepo.ClassifyRelation; the two must stay in sync.
 const relationTypePattern = "^(boundary|multipolygon)$"
 
+// relationTypeFilter is the relation selector for those types.
+const relationTypeFilter = `["type"~"` + relationTypePattern + `"]`
+
+// zoneAdminLevelFilter selects the admin levels that feed the border trees. It
+// mirrors the admin_level cases in osmrepo.ClassifyRelation; the two must stay
+// in sync.
+const zoneAdminLevelFilter = `["admin_level"~"^(2|4)$"]`
+
+// zonePlaceFilter selects the place values that feed the border trees. It
+// mirrors the place cases in osmrepo.ClassifyRelation; the two must stay in
+// sync.
+const zonePlaceFilter = `["place"~"^(city|town|village|hamlet|isolated_dwelling|farm)$"]`
+
 // relationsQuery selects the geometry relations the generator consumes inside
 // the bbox, then fetches every member way of that relation set with way(r).
 //
@@ -90,15 +150,68 @@ const relationTypePattern = "^(boundary|multipolygon)$"
 // down the way members of the relation set regardless of role; out body geom
 // returns each member way with its ordered node ids and coordinates. Every
 // selector corresponds to an osmrepo.ClassifyRelation branch: addressable
-// building relations, industrial/quarry areas and protected areas. Boundaries
-// and places (zones) are a later phase.
+// building relations, industrial/quarry areas and protected areas. Admin and
+// place zones are discovered separately by loadZoneRelations, because a bbox
+// relation filter misses a zone that contains the bbox without a member inside
+// it.
 func (r *Repository) relationsQuery() string {
 	bbox := r.bboxClause()
-	typeFilter := `["type"~"` + relationTypePattern + `"]`
 	return r.queryPrefix() +
-		"(rel" + typeFilter + `["building"]["addr:housenumber"]["addr:street"]` + bbox + ";" +
-		"rel" + typeFilter + `["landuse"~"^(quarry|industrial)$"]` + bbox + ";" +
-		"rel" + typeFilter + `["boundary"="protected_area"]` + bbox + ";);" +
+		"(rel" + relationTypeFilter + `["building"]["addr:housenumber"]["addr:street"]` + bbox + ";" +
+		"rel" + relationTypeFilter + `["landuse"~"^(quarry|industrial)$"]` + bbox + ";" +
+		"rel" + relationTypeFilter + `["boundary"="protected_area"]` + bbox + ";);" +
+		"out body;" +
+		"way(r);" +
+		"out body geom asc;"
+}
+
+// zoneSampleQuery selects the admin and place areas that contain one sample
+// point, then the pivot relations behind those areas.
+//
+// is_in(lat,lon) fills the default set with the areas that contain the point;
+// the area._ selectors filter that set by the same admin levels and place
+// values osmrepo.ClassifyRelation accepts; rel(pivot) turns the surviving
+// areas back into their relations. out ids keeps the response to type and id,
+// so no tags or geometry are transferred for a point that may sit inside many
+// administrative areas.
+//
+// area._ is the documented way to filter the is_in result set. An endpoint
+// that rejects it is handled by the zone scan as a tolerable capability gap;
+// see isUnsupportedAreaSelect.
+func (r *Repository) zoneSampleQuery(p orb.Point) string {
+	return r.queryPrefix() +
+		"is_in(" + formatPoint(p) + ");" +
+		"(" +
+		"area._" + zoneAdminLevelFilter + ";" +
+		"area._" + zonePlaceFilter + ";" +
+		");" +
+		"rel(pivot);" +
+		"out ids;"
+}
+
+// zoneMarginQuery selects the place relations whose boundary may reach into the
+// bbox, using a bbox expanded by ZoneMarginDegrees. The area index behind
+// is_in may not cover place relations, so this query is what finds a place
+// boundary that contains the bbox but has no member way inside it. The
+// expanded box is clamped and never wraps across the antimeridian; see
+// expandBBox.
+func (r *Repository) zoneMarginQuery() string {
+	return r.queryPrefix() +
+		"rel" + relationTypeFilter + zonePlaceFilter +
+		bboxClause(expandBBox(r.bbox, r.zoneMargin)) +
+		";out ids;"
+}
+
+// zoneFetchQuery fetches the discovered zone relations with their members and
+// every member way with geometry, so BuildPolygon can assemble the rings. The
+// id list is expected to be small; it is sent as one query.
+func (r *Repository) zoneFetchQuery(ids []int64) string {
+	list := make([]string, len(ids))
+	for i, id := range ids {
+		list[i] = strconv.FormatInt(id, 10)
+	}
+	return r.queryPrefix() +
+		"rel(id:" + strings.Join(list, ",") + ");" +
 		"out body;" +
 		"way(r);" +
 		"out body geom asc;"

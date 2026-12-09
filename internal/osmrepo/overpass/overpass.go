@@ -9,13 +9,29 @@
 // therefore reports every id as missing.
 //
 // IterRelations reads the boundary and multipolygon relations the generator
-// consumes (addressable buildings, industrial/quarry and protected areas) and,
+// consumes (addressable buildings, industrial/quarry and protected areas), the
+// admin (admin_level 2/4) and place relations that feed the border trees, and,
 // when Config.Locale is set, the associatedStreet and route relations that
 // carry name translations. Relation geometry is assembled from the member ways
 // returned by way(r); each assembled MultiPolygon is recorded before the
 // relation is yielded, so RelationPolygon can serve the generator's workers.
 // The relation scan is global for translations, so it runs once and is replayed
 // on later IterRelations calls instead of reissuing the queries.
+//
+// Zone relations are discovered separately from the bbox relation query: a
+// bbox filter misses a zone that contains the bbox but has no member inside it.
+// The scan samples is_in(lat,lon) over a ZoneSampleGrid x ZoneSampleGrid grid
+// of the bbox and also reads place-tagged relations from a bbox expanded by
+// ZoneMarginDegrees, then fetches the discovered relation ids once with their
+// member ways. Discovery failures fail the scan; the one exception is an
+// endpoint that rejects the documented area._ filter in the is_in query, which
+// is logged and tolerated because the place margin query still finds the
+// place-tagged zones. See isUnsupportedAreaSelect for the exact detection.
+//
+// The zone discovery queries assume standard Overpass QL support for
+// is_in(lat,lon), the area._ set filter, rel(pivot), out ids and rel(id:...).
+// A live instance that deviates is expected to reject the query clearly; this
+// package does not probe capabilities separately.
 //
 // Every response carries an osm3s.timestamp_osm_base snapshot timestamp. A
 // single Repository remembers the first non-empty timestamp and rejects a later
@@ -60,6 +76,18 @@ const (
 	DefaultUserAgent    = "rgeocache/1.0 (+https://github.com/royalcat/rgeocache)"
 	DefaultMaxRetries   = 3
 	DefaultRetryDelay   = time.Second
+
+	// DefaultZoneSampleGrid is the is_in sample grid (per axis) used to
+	// discover admin and place zones when Config.ZoneSampleGrid is zero or
+	// negative.
+	DefaultZoneSampleGrid = 3
+	// MaxZoneSampleGrid caps Config.ZoneSampleGrid.
+	MaxZoneSampleGrid = 5
+	// DefaultZoneMarginDegrees expands the place-relation discovery bbox when
+	// Config.ZoneMarginDegrees is zero.
+	DefaultZoneMarginDegrees = 0.5
+	// MaxZoneMarginDegrees caps Config.ZoneMarginDegrees.
+	MaxZoneMarginDegrees = 5.0
 )
 
 const (
@@ -104,6 +132,19 @@ type Config struct {
 	// translation stream, matching the generator: it only consults the
 	// localization cache when its preferred localization is non-empty.
 	Locale string
+	// ZoneSampleGrid is the number of is_in sample points per bbox axis used
+	// to discover the admin and place zones that contain the bbox. Zero or
+	// negative selects DefaultZoneSampleGrid; the value is clamped to
+	// 1..MaxZoneSampleGrid. A 1x1 grid samples the bbox center only.
+	ZoneSampleGrid int
+	// ZoneMarginDegrees expands the bbox of the place-relation discovery query
+	// by this many degrees on every side, so a place boundary that contains
+	// the bbox but has no member way inside it is still found. Zero selects
+	// DefaultZoneMarginDegrees; a negative value disables the expansion. The
+	// value is capped at MaxZoneMarginDegrees. The expanded box is clamped to
+	// the valid latitude and longitude ranges and never wraps across the
+	// antimeridian.
+	ZoneMarginDegrees float64
 	// Logger receives per-way and per-relation warnings about malformed or
 	// unusable geometry. Nil selects slog.Default().
 	Logger *slog.Logger
@@ -123,6 +164,8 @@ type Repository struct {
 	maxRetries   int
 	retryDelay   time.Duration
 	locale       string
+	zoneGrid     int
+	zoneMargin   float64
 	logger       *slog.Logger
 	client       *http.Client
 
@@ -173,6 +216,9 @@ func New(cfg Config) (*Repository, error) {
 	if cfg.Locale != "" && !localePattern.MatchString(cfg.Locale) {
 		return nil, fmt.Errorf("overpass: locale %q is not a safe OSM locale key (want %s)", cfg.Locale, localePattern)
 	}
+	if math.IsNaN(cfg.ZoneMarginDegrees) || math.IsInf(cfg.ZoneMarginDegrees, 0) {
+		return nil, fmt.Errorf("overpass: zone margin %v is not finite", cfg.ZoneMarginDegrees)
+	}
 
 	r := &Repository{
 		url:          cfg.URL,
@@ -184,6 +230,8 @@ func New(cfg Config) (*Repository, error) {
 		maxRetries:   cfg.MaxRetries,
 		retryDelay:   cfg.RetryDelay,
 		locale:       cfg.Locale,
+		zoneGrid:     cfg.ZoneSampleGrid,
+		zoneMargin:   cfg.ZoneMarginDegrees,
 		logger:       cfg.Logger,
 		polys:        make(map[int64]orb.MultiPolygon),
 	}
@@ -211,6 +259,17 @@ func New(cfg Config) (*Repository, error) {
 	if r.retryDelay <= 0 {
 		r.retryDelay = DefaultRetryDelay
 	}
+	if r.zoneGrid <= 0 {
+		r.zoneGrid = DefaultZoneSampleGrid
+	}
+	r.zoneGrid = min(r.zoneGrid, MaxZoneSampleGrid)
+	if r.zoneMargin == 0 {
+		r.zoneMargin = DefaultZoneMarginDegrees
+	}
+	if r.zoneMargin < 0 {
+		r.zoneMargin = 0
+	}
+	r.zoneMargin = min(r.zoneMargin, MaxZoneMarginDegrees)
 	if r.logger == nil {
 		r.logger = slog.Default()
 	}

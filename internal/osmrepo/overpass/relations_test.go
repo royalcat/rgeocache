@@ -67,6 +67,18 @@ func collectRelations(t *testing.T, repo *Repository) ([]osmrepo.Relation, error
 	return relations, nil
 }
 
+// zoneDiscoveryResponse answers a zone discovery query (is_in sample or place
+// margin) with an empty response, so a test that only cares about the other
+// relation streams discovers no zones. It reports whether ql was one of them.
+func zoneDiscoveryResponse(t *testing.T, w http.ResponseWriter, ql string) bool {
+	t.Helper()
+	if !strings.Contains(ql, "out ids") {
+		return false
+	}
+	writeOverpass(t, w, testTimestamp)
+	return true
+}
+
 func relationIDs(relations []osmrepo.Relation) []osm.RelationID {
 	ids := make([]osm.RelationID, len(relations))
 	for i, rel := range relations {
@@ -97,6 +109,9 @@ func TestRelationsGeometryRequestAndDecoding(t *testing.T) {
 		requests = append(requests, req)
 		mu.Unlock()
 
+		if zoneDiscoveryResponse(t, w, req.data) {
+			return
+		}
 		if !strings.Contains(req.data, "way(r)") {
 			t.Errorf("unexpected query: %s", req.data)
 			writeOverpass(t, w, testTimestamp)
@@ -120,7 +135,7 @@ func TestRelationsGeometryRequestAndDecoding(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	repo := newTestRepository(t, srv.URL, nil)
+	repo := newTestRepository(t, srv.URL, func(c *Config) { c.ZoneSampleGrid = 1 })
 
 	relations, err := collectRelations(t, repo)
 	if err != nil {
@@ -131,8 +146,8 @@ func TestRelationsGeometryRequestAndDecoding(t *testing.T) {
 	}
 
 	mu.Lock()
-	if len(requests) != 1 {
-		t.Errorf("got %d requests, want 1", len(requests))
+	if len(requests) != 3 {
+		t.Errorf("got %d requests, want the geometry query and two zone discovery queries", len(requests))
 	} else if requests[0].data != wantRelationsQuery {
 		t.Errorf("query =\n%s\nwant\n%s", requests[0].data, wantRelationsQuery)
 	}
@@ -229,6 +244,9 @@ func TestRelationTranslations(t *testing.T) {
 		requests = append(requests, req)
 		mu.Unlock()
 
+		if zoneDiscoveryResponse(t, w, req.data) {
+			return
+		}
 		if strings.Contains(req.data, "out tags") {
 			writeOverpass(t, w, testTimestamp,
 				relationElement(700,
@@ -239,7 +257,10 @@ func TestRelationTranslations(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	repo := newTestRepository(t, srv.URL, func(c *Config) { c.Locale = "ru" })
+	repo := newTestRepository(t, srv.URL, func(c *Config) {
+		c.Locale = "ru"
+		c.ZoneSampleGrid = 1
+	})
 
 	relations, err := collectRelations(t, repo)
 	if err != nil {
@@ -264,14 +285,14 @@ func TestRelationTranslations(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(requests) != 2 {
-		t.Fatalf("got %d requests, want 2 (geometry and translation)", len(requests))
+	if len(requests) != 4 {
+		t.Fatalf("got %d requests, want geometry, two zone discovery and translation queries", len(requests))
 	}
 	if requests[0].data != wantRelationsQuery {
 		t.Errorf("geometry query =\n%s\nwant\n%s", requests[0].data, wantRelationsQuery)
 	}
-	if requests[1].data != wantTranslationsQuery {
-		t.Errorf("translation query =\n%s\nwant\n%s", requests[1].data, wantTranslationsQuery)
+	if requests[3].data != wantTranslationsQuery {
+		t.Errorf("translation query =\n%s\nwant\n%s", requests[3].data, wantTranslationsQuery)
 	}
 }
 
@@ -284,6 +305,9 @@ func TestRelationTranslationsSkippedWithoutLocale(t *testing.T) {
 		mu.Lock()
 		requests = append(requests, req)
 		mu.Unlock()
+		if zoneDiscoveryResponse(t, w, req.data) {
+			return
+		}
 		if strings.Contains(req.data, "out tags") {
 			t.Errorf("translation query issued without a locale: %s", req.data)
 		}
@@ -291,7 +315,7 @@ func TestRelationTranslationsSkippedWithoutLocale(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	repo := newTestRepository(t, srv.URL, nil)
+	repo := newTestRepository(t, srv.URL, func(c *Config) { c.ZoneSampleGrid = 1 })
 
 	relations, err := collectRelations(t, repo)
 	if err != nil {
@@ -303,8 +327,8 @@ func TestRelationTranslationsSkippedWithoutLocale(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(requests) != 1 {
-		t.Fatalf("got %d requests, want only the geometry query", len(requests))
+	if len(requests) != 3 {
+		t.Fatalf("got %d requests, want the geometry query and two zone discovery queries", len(requests))
 	}
 	if requests[0].data != wantRelationsQuery {
 		t.Errorf("query =\n%s\nwant\n%s", requests[0].data, wantRelationsQuery)
@@ -313,18 +337,24 @@ func TestRelationTranslationsSkippedWithoutLocale(t *testing.T) {
 
 func TestRelationScanIsCached(t *testing.T) {
 	var mu sync.Mutex
-	geometryCalls, translationCalls := 0, 0
+	geometryCalls, zoneCalls, translationCalls := 0, 0, 0
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		req := capturePost(t, r)
 		mu.Lock()
-		if strings.Contains(req.data, "out tags") {
+		switch {
+		case strings.Contains(req.data, "out tags"):
 			translationCalls++
-		} else {
+		case strings.Contains(req.data, "out ids"):
+			zoneCalls++
+		default:
 			geometryCalls++
 		}
 		mu.Unlock()
 
+		if zoneDiscoveryResponse(t, w, req.data) {
+			return
+		}
 		if strings.Contains(req.data, "out tags") {
 			writeOverpass(t, w, testTimestamp,
 				relationElement(700, `{"type":"route","name":"Route 1","name:ru":"Маршрут 1"}`))
@@ -339,7 +369,10 @@ func TestRelationScanIsCached(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	repo := newTestRepository(t, srv.URL, func(c *Config) { c.Locale = "ru" })
+	repo := newTestRepository(t, srv.URL, func(c *Config) {
+		c.Locale = "ru"
+		c.ZoneSampleGrid = 1
+	})
 
 	first, err := collectRelations(t, repo)
 	if err != nil {
@@ -361,9 +394,9 @@ func TestRelationScanIsCached(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if geometryCalls != 1 || translationCalls != 1 {
-		t.Errorf("got %d geometry and %d translation requests, want one of each",
-			geometryCalls, translationCalls)
+	if geometryCalls != 1 || zoneCalls != 2 || translationCalls != 1 {
+		t.Errorf("got %d geometry, %d zone and %d translation requests, want one of each kind (zone has 2)",
+			geometryCalls, zoneCalls, translationCalls)
 	}
 }
 
@@ -376,12 +409,15 @@ func TestRelationsQueryOptions(t *testing.T) {
 		mu.Lock()
 		data = append(data, req.data)
 		mu.Unlock()
-		writeOverpass(t, w, testTimestamp)
+		if !zoneDiscoveryResponse(t, w, req.data) {
+			writeOverpass(t, w, testTimestamp)
+		}
 	}))
 	defer srv.Close()
 
 	repo := newTestRepository(t, srv.URL, func(c *Config) {
 		c.Locale = "ru"
+		c.ZoneSampleGrid = 1
 		c.QueryTimeout = 90 * time.Second
 		c.MaxSize = 1048576
 	})
@@ -389,21 +425,26 @@ func TestRelationsQueryOptions(t *testing.T) {
 		t.Fatalf("IterRelations: %v", err)
 	}
 
+	optionsPrefix := "[out:json][timeout:90][maxsize:1048576];"
 	wantGeometry := strings.Replace(wantRelationsQuery,
-		"[out:json][timeout:180];", "[out:json][timeout:90][maxsize:1048576];", 1)
+		"[out:json][timeout:180];", optionsPrefix, 1)
+	wantSample := strings.Replace(wantZoneSampleCenterQuery,
+		"[out:json][timeout:180];", optionsPrefix, 1)
+	wantMargin := strings.Replace(wantZoneMarginQuery,
+		"[out:json][timeout:180];", optionsPrefix, 1)
 	wantTranslation := strings.Replace(wantTranslationsQuery,
-		"[out:json][timeout:180];", "[out:json][timeout:90][maxsize:1048576];", 1)
+		"[out:json][timeout:180];", optionsPrefix, 1)
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(data) != 2 {
-		t.Fatalf("got %d requests, want 2", len(data))
+	if len(data) != 4 {
+		t.Fatalf("got %d requests, want 4", len(data))
 	}
-	if data[0] != wantGeometry {
-		t.Errorf("geometry query =\n%s\nwant\n%s", data[0], wantGeometry)
-	}
-	if data[1] != wantTranslation {
-		t.Errorf("translation query =\n%s\nwant\n%s", data[1], wantTranslation)
+	want := []string{wantGeometry, wantSample, wantMargin, wantTranslation}
+	for i := range want {
+		if data[i] != want[i] {
+			t.Errorf("request %d =\n%s\nwant\n%s", i, data[i], want[i])
+		}
 	}
 }
 
@@ -412,7 +453,10 @@ func TestRelationWithoutUsableGeometryIsSkipped(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = capturePost(t, r)
+		req := capturePost(t, r)
+		if zoneDiscoveryResponse(t, w, req.data) {
+			return
+		}
 		writeOverpass(t, w, testTimestamp,
 			// The member way is not in the response: the relation cannot be
 			// assembled and is skipped.
@@ -469,6 +513,9 @@ func TestRelationTimestampChangeBetweenQueries(t *testing.T) {
 		requests++
 		mu.Unlock()
 
+		if zoneDiscoveryResponse(t, w, req.data) {
+			return
+		}
 		if strings.Contains(req.data, "out tags") {
 			writeOverpass(t, w, otherTimestamp,
 				relationElement(700, `{"type":"route","name":"Route 1","name:ru":"Маршрут 1"}`))
@@ -478,7 +525,10 @@ func TestRelationTimestampChangeBetweenQueries(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	repo := newTestRepository(t, srv.URL, func(c *Config) { c.Locale = "ru" })
+	repo := newTestRepository(t, srv.URL, func(c *Config) {
+		c.Locale = "ru"
+		c.ZoneSampleGrid = 1
+	})
 
 	relations, err := collectRelations(t, repo)
 	if err == nil {
@@ -498,8 +548,8 @@ func TestRelationTimestampChangeBetweenQueries(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if requests != 2 {
-		t.Errorf("got %d requests, want 2 (the cached scan reissues nothing)", requests)
+	if requests != 4 {
+		t.Errorf("got %d requests, want 4 (the cached scan reissues nothing)", requests)
 	}
 }
 
