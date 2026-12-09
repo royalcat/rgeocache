@@ -497,7 +497,7 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 	if plan.Postpass != nil {
 		log.Info("Input source",
 			"source", "postpass",
-			"url", plan.Postpass.URL,
+			"endpoint", endpointHost(plan.Postpass.URL),
 			"bbox", plan.Postpass.BBox,
 			"page_size", plan.Postpass.PageSize,
 			"locale", plan.Postpass.Locale,
@@ -510,7 +510,7 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 	} else if plan.Overpass != nil {
 		log.Info("Input source",
 			"source", "overpass",
-			"url", plan.Overpass.URL,
+			"endpoint", endpointHost(plan.Overpass.URL),
 			"headers", len(plan.Overpass.Headers),
 			"bbox", plan.Overpass.BBox,
 			"timeout", plan.Overpass.Timeout,

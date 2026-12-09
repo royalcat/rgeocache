@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -198,6 +199,16 @@ func parseBBox(flag, text string) (orb.Bound, error) {
 		)
 	}
 	return b, nil
+}
+
+// endpointHost renders an endpoint for logs without its path or query. Source
+// URLs may embed API keys in the path, so logging the full URL would leak them.
+func endpointHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "<invalid>"
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // parseHeaders turns repeatable --overpass-header "key:value" values into the

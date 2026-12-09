@@ -225,3 +225,22 @@ func TestSelectSourceOverpassErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestEndpointHost(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"path key is removed", "https://overpass.example/my-key/api/interpreter", "https://overpass.example"},
+		{"userinfo is removed", "https://user:secret@overpass.example/api", "https://overpass.example"},
+		{"invalid", "::not a url::", "<invalid>"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := endpointHost(tt.in); got != tt.want {
+				t.Fatalf("endpointHost(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
