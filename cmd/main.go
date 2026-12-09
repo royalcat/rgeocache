@@ -27,6 +27,7 @@ import (
 	"github.com/royalcat/rgeocache/geoparser"
 	"github.com/royalcat/rgeocache/internal/diskcheck"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
+	"github.com/royalcat/rgeocache/internal/osmrepo/overpass"
 	"github.com/royalcat/rgeocache/internal/osmrepo/pbf"
 	"github.com/royalcat/rgeocache/internal/osmrepo/postpass"
 	"github.com/royalcat/rgeocache/internal/progress"
@@ -115,7 +116,7 @@ func main() {
 						Name:      "input",
 						Aliases:   []string{"i"},
 						TakesFile: true,
-						Usage:     "OSM PBF input files; mutually exclusive with --postpass-bbox",
+						Usage:     "OSM PBF input files; mutually exclusive with --postpass-bbox and --overpass-bbox",
 					},
 					&cli.StringFlag{
 						Name:  "postpass-bbox",
@@ -144,6 +145,50 @@ func main() {
 						Value:       postpass.DefaultMaxRetries,
 						DefaultText: strconv.Itoa(postpass.DefaultMaxRetries),
 						Usage:       "retries of a retryable Postpass response",
+					},
+					&cli.StringFlag{
+						Name:  "overpass-bbox",
+						Usage: "read OSM data from an Overpass endpoint inside minLon,minLat,maxLon,maxLat instead of PBF inputs",
+					},
+					&cli.StringFlag{
+						Name:  "overpass-url",
+						Usage: "Overpass interpreter endpoint used with --overpass-bbox (required; the endpoint is caller-owned)",
+					},
+					&cli.DurationFlag{
+						Name:        "overpass-timeout",
+						Value:       overpass.DefaultTimeout,
+						DefaultText: overpass.DefaultTimeout.String(),
+						Usage:       "timeout of one Overpass HTTP request",
+					},
+					&cli.DurationFlag{
+						Name:        "overpass-query-timeout",
+						Value:       overpass.DefaultQueryTimeout,
+						DefaultText: overpass.DefaultQueryTimeout.String(),
+						Usage:       "Overpass QL [timeout:] budget",
+					},
+					&cli.Int64Flag{
+						Name:        "overpass-maxsize",
+						Value:       0,
+						DefaultText: "0",
+						Usage:       "Overpass QL [maxsize:] budget in bytes (0 omits the option)",
+					},
+					&cli.IntFlag{
+						Name:        "overpass-max-retries",
+						Value:       overpass.DefaultMaxRetries,
+						DefaultText: strconv.Itoa(overpass.DefaultMaxRetries),
+						Usage:       "retries of a retryable Overpass response",
+					},
+					&cli.IntFlag{
+						Name:        "overpass-zone-sample-grid",
+						Value:       overpass.DefaultZoneSampleGrid,
+						DefaultText: strconv.Itoa(overpass.DefaultZoneSampleGrid),
+						Usage:       "is_in sample points per bbox axis used to discover zones",
+					},
+					&cli.Float64Flag{
+						Name:        "overpass-zone-margin",
+						Value:       overpass.DefaultZoneMarginDegrees,
+						DefaultText: strconv.FormatFloat(overpass.DefaultZoneMarginDegrees, 'f', -1, 64),
+						Usage:       "degrees the place-relation discovery bbox is expanded by",
 					},
 					&cli.IntFlag{
 						Name:        "threads",
@@ -397,16 +442,40 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 			postpassFlags = append(postpassFlags, name)
 		}
 	}
+	overpassFlags := make([]string, 0, 7)
+	for _, name := range []string{
+		"overpass-url",
+		"overpass-timeout",
+		"overpass-query-timeout",
+		"overpass-maxsize",
+		"overpass-max-retries",
+		"overpass-zone-sample-grid",
+		"overpass-zone-margin",
+	} {
+		if cmd.IsSet(name) {
+			overpassFlags = append(overpassFlags, name)
+		}
+	}
 	plan, err := selectSource(sourceOptions{
-		Inputs:             cmd.StringSlice("input"),
-		PostpassBBoxSet:    cmd.IsSet("postpass-bbox"),
-		PostpassBBox:       cmd.String("postpass-bbox"),
-		PostpassFlags:      postpassFlags,
-		PostpassURL:        cmd.String("postpass-url"),
-		PostpassPageSize:   cmd.Int("postpass-page-size"),
-		PostpassTimeout:    cmd.Duration("postpass-timeout"),
-		PostpassMaxRetries: cmd.Int("postpass-max-retries"),
-		Locale:             preferredLocalization,
+		Inputs:                 cmd.StringSlice("input"),
+		PostpassBBoxSet:        cmd.IsSet("postpass-bbox"),
+		PostpassBBox:           cmd.String("postpass-bbox"),
+		PostpassFlags:          postpassFlags,
+		PostpassURL:            cmd.String("postpass-url"),
+		PostpassPageSize:       cmd.Int("postpass-page-size"),
+		PostpassTimeout:        cmd.Duration("postpass-timeout"),
+		PostpassMaxRetries:     cmd.Int("postpass-max-retries"),
+		OverpassBBoxSet:        cmd.IsSet("overpass-bbox"),
+		OverpassBBox:           cmd.String("overpass-bbox"),
+		OverpassFlags:          overpassFlags,
+		OverpassURL:            cmd.String("overpass-url"),
+		OverpassTimeout:        cmd.Duration("overpass-timeout"),
+		OverpassQueryTimeout:   cmd.Duration("overpass-query-timeout"),
+		OverpassMaxSize:        cmd.Int64("overpass-maxsize"),
+		OverpassMaxRetries:     cmd.Int("overpass-max-retries"),
+		OverpassZoneSampleGrid: cmd.Int("overpass-zone-sample-grid"),
+		OverpassZoneMargin:     cmd.Float64("overpass-zone-margin"),
+		Locale:                 preferredLocalization,
 	})
 	if err != nil {
 		return err
@@ -432,6 +501,23 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 			return err
 		}
 		repo = postpassRepo
+	} else if plan.Overpass != nil {
+		log.Info("Input source",
+			"source", "overpass",
+			"url", plan.Overpass.URL,
+			"bbox", plan.Overpass.BBox,
+			"timeout", plan.Overpass.Timeout,
+			"query_timeout", plan.Overpass.QueryTimeout,
+			"maxsize", plan.Overpass.MaxSize,
+			"zone_sample_grid", plan.Overpass.ZoneSampleGrid,
+			"zone_margin", plan.Overpass.ZoneMarginDegrees,
+			"locale", plan.Overpass.Locale,
+		)
+		overpassRepo, err := overpass.New(*plan.Overpass)
+		if err != nil {
+			return err
+		}
+		repo = overpassRepo
 	} else {
 		inputs := plan.Inputs
 		log.Info("Input maps", "maps", inputs)

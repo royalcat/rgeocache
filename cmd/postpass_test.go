@@ -8,44 +8,47 @@ import (
 	"github.com/paulmach/orb"
 )
 
-func TestParsePostpassBBox(t *testing.T) {
+func TestParseBBox(t *testing.T) {
 	tests := []struct {
 		name    string
+		flag    string
 		text    string
 		want    orb.Bound
 		wantErr bool
 	}{
 		{
 			name: "valid",
+			flag: "postpass-bbox",
 			text: "-0.1278,51.5074,-0.1200,51.5120",
 			want: orb.Bound{Min: orb.Point{-0.1278, 51.5074}, Max: orb.Point{-0.12, 51.512}},
 		},
 		{
 			name: "whitespace",
+			flag: "overpass-bbox",
 			text: " -1 , -2 , 3 , 4 ",
 			want: orb.Bound{Min: orb.Point{-1, -2}, Max: orb.Point{3, 4}},
 		},
-		{name: "too few values", text: "1,2,3", wantErr: true},
-		{name: "too many values", text: "1,2,3,4,5", wantErr: true},
-		{name: "empty", text: "", wantErr: true},
-		{name: "not a number", text: "a,2,3,4", wantErr: true},
-		{name: "trailing comma", text: "1,2,3,", wantErr: true},
-		{name: "NaN", text: "NaN,2,3,4", wantErr: true},
-		{name: "+Inf", text: "1,2,+Inf,4", wantErr: true},
-		{name: "-Inf", text: "1,-Inf,3,4", wantErr: true},
-		{name: "inverted longitude", text: "4,2,3,4", wantErr: true},
-		{name: "inverted latitude", text: "1,4,3,2", wantErr: true},
-		{name: "equal bounds", text: "1,2,1,2", wantErr: true},
+		{name: "too few values", flag: "postpass-bbox", text: "1,2,3", wantErr: true},
+		{name: "too many values", flag: "postpass-bbox", text: "1,2,3,4,5", wantErr: true},
+		{name: "empty", flag: "postpass-bbox", text: "", wantErr: true},
+		{name: "not a number", flag: "postpass-bbox", text: "a,2,3,4", wantErr: true},
+		{name: "trailing comma", flag: "postpass-bbox", text: "1,2,3,", wantErr: true},
+		{name: "NaN", flag: "postpass-bbox", text: "NaN,2,3,4", wantErr: true},
+		{name: "+Inf", flag: "postpass-bbox", text: "1,2,+Inf,4", wantErr: true},
+		{name: "-Inf", flag: "postpass-bbox", text: "1,-Inf,3,4", wantErr: true},
+		{name: "inverted longitude", flag: "postpass-bbox", text: "4,2,3,4", wantErr: true},
+		{name: "inverted latitude", flag: "postpass-bbox", text: "1,4,3,2", wantErr: true},
+		{name: "equal bounds", flag: "postpass-bbox", text: "1,2,1,2", wantErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parsePostpassBBox(tc.text)
+			got, err := parseBBox(tc.flag, tc.text)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
 			}
 			if tc.wantErr {
-				if !strings.Contains(err.Error(), "--postpass-bbox") {
-					t.Errorf("error %q does not mention --postpass-bbox", err)
+				if !strings.Contains(err.Error(), "--"+tc.flag) {
+					t.Errorf("error %q does not mention --%s", err, tc.flag)
 				}
 				return
 			}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/paulmach/orb"
+	"github.com/royalcat/rgeocache/internal/osmrepo/overpass"
 	"github.com/royalcat/rgeocache/internal/osmrepo/postpass"
 )
 
@@ -30,30 +31,87 @@ type sourceOptions struct {
 	PostpassTimeout    time.Duration
 	PostpassMaxRetries int
 
+	// OverpassBBoxSet reports whether --overpass-bbox was given, and
+	// OverpassBBox is its raw "minLon,minLat,maxLon,maxLat" value.
+	OverpassBBoxSet bool
+	OverpassBBox    string
+
+	// OverpassFlags names the other Overpass-specific flags that were set, so
+	// the validation can point at the one that needs --overpass-bbox.
+	OverpassFlags []string
+
+	OverpassURL            string
+	OverpassTimeout        time.Duration
+	OverpassQueryTimeout   time.Duration
+	OverpassMaxSize        int64
+	OverpassMaxRetries     int
+	OverpassZoneSampleGrid int
+	OverpassZoneMargin     float64
+
 	// Locale is the generator's preferred localization with "official"
-	// already mapped to the empty string. It is the Postpass locale too.
+	// already mapped to the empty string. It is the Postpass and Overpass
+	// locale too.
 	Locale string
 }
 
 // sourcePlan is the validated choice of OSM input for generate. Exactly one of
-// Inputs and Postpass is non-empty.
+// Inputs, Postpass and Overpass is selected.
 type sourcePlan struct {
 	Inputs   []string
 	Postpass *postpass.Config
+	Overpass *overpass.Config
 }
 
 // selectSource validates the input flags and decides which source generate
 // reads from. It touches no files and no network.
 func selectSource(opt sourceOptions) (sourcePlan, error) {
-	if !opt.PostpassBBoxSet {
-		if len(opt.PostpassFlags) > 0 {
-			return sourcePlan{}, fmt.Errorf(
-				"--%s requires --postpass-bbox",
-				opt.PostpassFlags[0],
-			)
+	// A flag that configures a remote source is meaningless without that
+	// source's bbox, so point at the flag the user set.
+	if !opt.PostpassBBoxSet && len(opt.PostpassFlags) > 0 {
+		return sourcePlan{}, fmt.Errorf(
+			"--%s requires --postpass-bbox",
+			opt.PostpassFlags[0],
+		)
+	}
+	if !opt.OverpassBBoxSet && len(opt.OverpassFlags) > 0 {
+		return sourcePlan{}, fmt.Errorf(
+			"--%s requires --overpass-bbox",
+			opt.OverpassFlags[0],
+		)
+	}
+
+	if opt.OverpassBBoxSet {
+		if len(opt.Inputs) > 0 {
+			return sourcePlan{}, fmt.Errorf("--overpass-bbox cannot be combined with --input")
 		}
+		if opt.PostpassBBoxSet {
+			return sourcePlan{}, fmt.Errorf("--overpass-bbox cannot be combined with --postpass-bbox")
+		}
+		if opt.OverpassURL == "" {
+			return sourcePlan{}, fmt.Errorf("--overpass-url is required with --overpass-bbox")
+		}
+		bbox, err := parseBBox("overpass-bbox", opt.OverpassBBox)
+		if err != nil {
+			return sourcePlan{}, err
+		}
+		return sourcePlan{Overpass: &overpass.Config{
+			URL:               opt.OverpassURL,
+			BBox:              bbox,
+			Timeout:           opt.OverpassTimeout,
+			QueryTimeout:      opt.OverpassQueryTimeout,
+			MaxSize:           opt.OverpassMaxSize,
+			MaxRetries:        opt.OverpassMaxRetries,
+			ZoneSampleGrid:    opt.OverpassZoneSampleGrid,
+			ZoneMarginDegrees: opt.OverpassZoneMargin,
+			Locale:            opt.Locale,
+		}}, nil
+	}
+
+	if !opt.PostpassBBoxSet {
 		if len(opt.Inputs) == 0 {
-			return sourcePlan{}, fmt.Errorf("either --input or --postpass-bbox must be set")
+			return sourcePlan{}, fmt.Errorf(
+				"either --input, --postpass-bbox or --overpass-bbox must be set",
+			)
 		}
 		return sourcePlan{Inputs: opt.Inputs}, nil
 	}
@@ -62,7 +120,7 @@ func selectSource(opt sourceOptions) (sourcePlan, error) {
 		return sourcePlan{}, fmt.Errorf("--postpass-bbox cannot be combined with --input")
 	}
 
-	bbox, err := parsePostpassBBox(opt.PostpassBBox)
+	bbox, err := parseBBox("postpass-bbox", opt.PostpassBBox)
 	if err != nil {
 		return sourcePlan{}, err
 	}
@@ -77,13 +135,14 @@ func selectSource(opt sourceOptions) (sourcePlan, error) {
 	}}, nil
 }
 
-// parsePostpassBBox parses "minLon,minLat,maxLon,maxLat" into a bound. All
-// four values must be finite and the minimums must be less than the maximums.
-func parsePostpassBBox(text string) (orb.Bound, error) {
+// parseBBox parses a "minLon,minLat,maxLon,maxLat" flag value into a bound.
+// flag is the flag name used in error messages. All four values must be finite
+// and the minimums must be less than the maximums.
+func parseBBox(flag, text string) (orb.Bound, error) {
 	parts := strings.Split(text, ",")
 	if len(parts) != 4 {
 		return orb.Bound{}, fmt.Errorf(
-			"invalid --postpass-bbox %q: want minLon,minLat,maxLon,maxLat", text,
+			"invalid --%s %q: want minLon,minLat,maxLon,maxLat", flag, text,
 		)
 	}
 
@@ -93,7 +152,7 @@ func parsePostpassBBox(text string) (orb.Bound, error) {
 		v, err := strconv.ParseFloat(value, 64)
 		if err != nil {
 			return orb.Bound{}, fmt.Errorf(
-				"invalid --postpass-bbox %q: %q is not a number", text, value,
+				"invalid --%s %q: %q is not a number", flag, text, value,
 			)
 		}
 		values[i] = v
@@ -114,20 +173,20 @@ func parsePostpassBBox(text string) (orb.Bound, error) {
 	} {
 		if math.IsNaN(c.value) || math.IsInf(c.value, 0) {
 			return orb.Bound{}, fmt.Errorf(
-				"invalid --postpass-bbox %q: %s is not finite", text, c.name,
+				"invalid --%s %q: %s is not finite", flag, text, c.name,
 			)
 		}
 	}
 	if !(b.Min.X() < b.Max.X()) {
 		return orb.Bound{}, fmt.Errorf(
-			"invalid --postpass-bbox %q: minLon %v must be less than maxLon %v",
-			text, b.Min.X(), b.Max.X(),
+			"invalid --%s %q: minLon %v must be less than maxLon %v",
+			flag, text, b.Min.X(), b.Max.X(),
 		)
 	}
 	if !(b.Min.Y() < b.Max.Y()) {
 		return orb.Bound{}, fmt.Errorf(
-			"invalid --postpass-bbox %q: minLat %v must be less than maxLat %v",
-			text, b.Min.Y(), b.Max.Y(),
+			"invalid --%s %q: minLat %v must be less than maxLat %v",
+			flag, text, b.Min.Y(), b.Max.Y(),
 		)
 	}
 	return b, nil
