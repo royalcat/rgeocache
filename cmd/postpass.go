@@ -40,6 +40,9 @@ type sourceOptions struct {
 	// the validation can point at the one that needs --overpass-bbox.
 	OverpassFlags []string
 
+	// OverpassHeaders are the repeatable --overpass-header "key:value"
+	// entries, parsed by selectSource into the Config's request headers.
+	OverpassHeaders        []string
 	OverpassURL            string
 	OverpassTimeout        time.Duration
 	OverpassQueryTimeout   time.Duration
@@ -94,8 +97,13 @@ func selectSource(opt sourceOptions) (sourcePlan, error) {
 		if err != nil {
 			return sourcePlan{}, err
 		}
+		headers, err := parseHeaders(opt.OverpassHeaders)
+		if err != nil {
+			return sourcePlan{}, err
+		}
 		return sourcePlan{Overpass: &overpass.Config{
 			URL:               opt.OverpassURL,
+			Headers:           headers,
 			BBox:              bbox,
 			Timeout:           opt.OverpassTimeout,
 			QueryTimeout:      opt.OverpassQueryTimeout,
@@ -190,4 +198,37 @@ func parseBBox(flag, text string) (orb.Bound, error) {
 		)
 	}
 	return b, nil
+}
+
+// parseHeaders turns repeatable --overpass-header "key:value" values into the
+// Overpass request headers. The name and value are trimmed of surrounding
+// whitespace; an entry without a colon or with an empty name or value is
+// rejected. A later entry for the same name replaces an earlier one.
+func parseHeaders(entries []string) (map[string]string, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	headers := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		name, value, ok := strings.Cut(entry, ":")
+		if !ok {
+			return nil, fmt.Errorf(
+				"invalid --overpass-header %q: want key:value", entry,
+			)
+		}
+		name = strings.TrimSpace(name)
+		value = strings.TrimSpace(value)
+		if name == "" {
+			return nil, fmt.Errorf(
+				"invalid --overpass-header %q: header name is empty", entry,
+			)
+		}
+		if value == "" {
+			return nil, fmt.Errorf(
+				"invalid --overpass-header %q: header value is empty", entry,
+			)
+		}
+		headers[name] = value
+	}
+	return headers, nil
 }

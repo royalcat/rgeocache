@@ -1,6 +1,7 @@
 package main
 
 import (
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -67,6 +68,88 @@ func TestSelectSourceOverpassEmptyLocale(t *testing.T) {
 	}
 }
 
+func TestSelectSourceOverpassHeaders(t *testing.T) {
+	opt := overpassOpts()
+	opt.OverpassHeaders = []string{"Authorization: Bearer x", "X-Maps-Platform: web"}
+	plan, err := selectSource(opt)
+	if err != nil {
+		t.Fatalf("selectSource: %v", err)
+	}
+	want := map[string]string{
+		"Authorization":   "Bearer x",
+		"X-Maps-Platform": "web",
+	}
+	if !maps.Equal(plan.Overpass.Headers, want) {
+		t.Fatalf("headers = %v, want %v", plan.Overpass.Headers, want)
+	}
+}
+
+func TestSelectSourceOverpassHeadersWithoutFlags(t *testing.T) {
+	opt := overpassOpts()
+	plan, err := selectSource(opt)
+	if err != nil {
+		t.Fatalf("selectSource: %v", err)
+	}
+	if plan.Overpass.Headers != nil {
+		t.Fatalf("headers = %v, want nil", plan.Overpass.Headers)
+	}
+}
+
+func TestSelectSourceOverpassHeaderDuplicateLastWins(t *testing.T) {
+	opt := overpassOpts()
+	opt.OverpassHeaders = []string{
+		" Authorization : Bearer first ",
+		"Authorization: Bearer second",
+	}
+	plan, err := selectSource(opt)
+	if err != nil {
+		t.Fatalf("selectSource: %v", err)
+	}
+	if got := plan.Overpass.Headers["Authorization"]; got != "Bearer second" {
+		t.Fatalf("Authorization = %q, want %q", got, "Bearer second")
+	}
+	if len(plan.Overpass.Headers) != 1 {
+		t.Fatalf("headers = %v, want one entry", plan.Overpass.Headers)
+	}
+}
+
+func TestSelectSourceOverpassHeaderErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		entry string
+		want  string
+	}{
+		{"no colon", "Authorization Bearer x", "want key:value"},
+		{"empty name", ": Bearer x", "header name is empty"},
+		{"blank name", "  : Bearer x", "header name is empty"},
+		{"empty value", "Authorization:", "header value is empty"},
+		{"blank value", "Authorization:   ", "header value is empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := overpassOpts()
+			opt.OverpassHeaders = []string{tc.entry}
+			_, err := selectSource(opt)
+			if err == nil || !strings.Contains(err.Error(), "--overpass-header") ||
+				!strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want a %q error", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSelectSourceOverpassHeaderRequiresBBox(t *testing.T) {
+	opt := sourceOptions{
+		Inputs:          []string{"a.osm.pbf"},
+		OverpassFlags:   []string{"overpass-header"},
+		OverpassHeaders: []string{"Authorization: Bearer x"},
+	}
+	_, err := selectSource(opt)
+	if err == nil ||
+		!strings.Contains(err.Error(), "--overpass-header requires --overpass-bbox") {
+		t.Fatalf("err = %v, want --overpass-header requires --overpass-bbox", err)
+	}
+}
+
 func TestSelectSourceOverpassErrors(t *testing.T) {
 	t.Run("missing url", func(t *testing.T) {
 		opt := overpassOpts()
@@ -114,6 +197,7 @@ func TestSelectSourceOverpassErrors(t *testing.T) {
 	t.Run("overpass flag without bbox", func(t *testing.T) {
 		for _, name := range []string{
 			"overpass-url",
+			"overpass-header",
 			"overpass-timeout",
 			"overpass-query-timeout",
 			"overpass-maxsize",

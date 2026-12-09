@@ -154,6 +154,10 @@ func main() {
 						Name:  "overpass-url",
 						Usage: "Overpass interpreter endpoint used with --overpass-bbox (required; the endpoint is caller-owned)",
 					},
+					&cli.StringSliceFlag{
+						Name:  "overpass-header",
+						Usage: "HTTP header for the Overpass endpoint in key:value form; repeatable (for example Authorization or X-Maps-Access-Token)",
+					},
 					&cli.DurationFlag{
 						Name:        "overpass-timeout",
 						Value:       overpass.DefaultTimeout,
@@ -442,9 +446,10 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 			postpassFlags = append(postpassFlags, name)
 		}
 	}
-	overpassFlags := make([]string, 0, 7)
+	overpassFlags := make([]string, 0, 8)
 	for _, name := range []string{
 		"overpass-url",
+		"overpass-header",
 		"overpass-timeout",
 		"overpass-query-timeout",
 		"overpass-maxsize",
@@ -469,6 +474,7 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 		OverpassBBox:           cmd.String("overpass-bbox"),
 		OverpassFlags:          overpassFlags,
 		OverpassURL:            cmd.String("overpass-url"),
+		OverpassHeaders:        cmd.StringSlice("overpass-header"),
 		OverpassTimeout:        cmd.Duration("overpass-timeout"),
 		OverpassQueryTimeout:   cmd.Duration("overpass-query-timeout"),
 		OverpassMaxSize:        cmd.Int64("overpass-maxsize"),
@@ -505,6 +511,7 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 		log.Info("Input source",
 			"source", "overpass",
 			"url", plan.Overpass.URL,
+			"headers", len(plan.Overpass.Headers),
 			"bbox", plan.Overpass.BBox,
 			"timeout", plan.Overpass.Timeout,
 			"query_timeout", plan.Overpass.QueryTimeout,
