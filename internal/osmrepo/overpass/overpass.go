@@ -179,6 +179,12 @@ type Repository struct {
 	// progress stages that ask cannot repeat the queries.
 	countsOnce sync.Once
 	counts     osmrepo.Counts
+	countsErr  error
+
+	// planCounts caches the per-tile counts of PlanTiles by bbox, including
+	// failures, so a plan never counts the same tile twice.
+	planMu     sync.Mutex
+	planCounts map[string]tileCount
 
 	// The relation scan is expensive and global (translations carry no bbox),
 	// so it runs once and is replayed: the generator calls IterRelations for

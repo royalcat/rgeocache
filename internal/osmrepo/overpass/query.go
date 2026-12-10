@@ -232,42 +232,44 @@ func (r *Repository) translationSelector() string {
 
 // The count queries below mirror the selectors of the streams they measure and
 // replace their output statement with out count, which asks the endpoint for
-// the element totals alone instead of the objects themselves. See Counts.
+// the element totals alone instead of the objects themselves. They take the
+// bbox as an argument because the tile planner counts arbitrary candidate
+// tiles; Counts passes the configured one. See Counts.
 
-// addressNodesCountQuery counts the addressable nodes inside the bbox.
-func (r *Repository) addressNodesCountQuery() string {
+// addressNodesCountQuery counts the addressable nodes inside b.
+func (r *Repository) addressNodesCountQuery(b orb.Bound) string {
 	return r.queryPrefix() +
-		`node["addr:housenumber"]["addr:street"]["building"]` + r.bboxClause() +
+		`node["addr:housenumber"]["addr:street"]["building"]` + bboxClause(b) +
 		";out count;"
 }
 
-// roadWaysCountQuery counts the cached highway ways inside the bbox.
-func (r *Repository) roadWaysCountQuery() string {
+// roadWaysCountQuery counts the cached highway ways inside b.
+func (r *Repository) roadWaysCountQuery(b orb.Bound) string {
 	return r.queryPrefix() +
-		`way["highway"~"` + highwayPattern + `"]` + r.bboxClause() +
+		`way["highway"~"` + highwayPattern + `"]` + bboxClause(b) +
 		";out count;"
 }
 
-// buildingWaysCountQuery counts the addressable building ways inside the bbox.
-func (r *Repository) buildingWaysCountQuery() string {
+// buildingWaysCountQuery counts the addressable building ways inside b.
+func (r *Repository) buildingWaysCountQuery(b orb.Bound) string {
 	return r.queryPrefix() +
-		`way["building"]["addr:housenumber"]["addr:street"]` + r.bboxClause() +
+		`way["building"]["addr:housenumber"]["addr:street"]` + bboxClause(b) +
 		";out count;"
 }
 
 // buildingRelationsCountQuery counts the addressable building relations inside
-// the bbox.
-func (r *Repository) buildingRelationsCountQuery() string {
+// b.
+func (r *Repository) buildingRelationsCountQuery(b orb.Bound) string {
 	return r.queryPrefix() +
-		"rel" + relationTypeFilter + `["building"]["addr:housenumber"]["addr:street"]` + r.bboxClause() +
+		"rel" + relationTypeFilter + `["building"]["addr:housenumber"]["addr:street"]` + bboxClause(b) +
 		";out count;"
 }
 
 // areaRelationsCountQuery counts the industrial/quarry and protected area
-// relations inside the bbox. The union deduplicates a relation matched by both
+// relations inside b. The union deduplicates a relation matched by both
 // selectors, so out count reports the size of the classified area stream.
-func (r *Repository) areaRelationsCountQuery() string {
-	bbox := r.bboxClause()
+func (r *Repository) areaRelationsCountQuery(b orb.Bound) string {
+	bbox := bboxClause(b)
 	return r.queryPrefix() +
 		"(rel" + relationTypeFilter + `["landuse"~"^(quarry|industrial)$"]` + bbox + ";" +
 		"rel" + relationTypeFilter + `["boundary"="protected_area"]` + bbox + ";);" +

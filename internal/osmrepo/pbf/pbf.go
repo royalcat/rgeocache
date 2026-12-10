@@ -208,6 +208,24 @@ func (r *Repository) Counts() osmrepo.Counts {
 	}
 }
 
+// worldBBox is the area a PBF plan reports. A PBF repository has no configured
+// bbox: the input files are already the spatial extract the caller chose.
+var worldBBox = orb.Bound{Min: orb.Point{-180, -90}, Max: orb.Point{180, 90}}
+
+// PlanTiles implements osmrepo.TilePlanner. PBF planning is not spatial: the
+// database indexes objects by id, not by geometry, so it cannot count an
+// arbitrary bbox without a full scan. The repository therefore reports one
+// tile covering the world with the database's object counts (which are
+// overestimates of the classified streams, see Counts). Sharding a PBF input
+// by file (several --input files, or splitting the extract beforehand) stays
+// external.
+func (r *Repository) PlanTiles(opts osmrepo.TileOptions) ([]osmrepo.Tile, error) {
+	if _, err := opts.Normalize(); err != nil {
+		return nil, err
+	}
+	return []osmrepo.Tile{{BBox: worldBBox, Counts: r.Counts()}}, nil
+}
+
 // Metadata returns an empty metadata block: a PBF file carries no generation
 // timestamp.
 func (r *Repository) Metadata() osmrepo.Metadata {

@@ -43,8 +43,11 @@ type Repository interface {
 	NodeCoords(ids []osm.NodeID, dst []NodeCoord) error
 
 	// Counts reports approximate stream sizes. They are used for progress
-	// output only and may be overestimates or zero.
+	// output and may be overestimates or zero.
 	Counts() Counts
+	// PlanTiles splits the repository's configured area into independently
+	// generatable tiles; see TilePlanner.
+	PlanTiles(TileOptions) ([]Tile, error)
 	// Metadata describes the data the repository serves.
 	Metadata() Metadata
 	// Stats reports the counters of the node coordinate cache, if any.
@@ -151,7 +154,7 @@ func ClassifyZone(tags osm.Tags) (ZoneKind, bool) {
 }
 
 // Counts are the approximate sizes of the classified streams. They feed
-// progress output only.
+// progress output and tile planning.
 type Counts struct {
 	AddressNodes         int64
 	RoadWays             int64
@@ -160,6 +163,18 @@ type Counts struct {
 	BuildingRelations    int64
 	AreaRelations        int64
 	TranslationRelations int64
+}
+
+// Work is the per-tile workload the planner compares with
+// TileOptions.MaxElements: the streams whose size is proportional to a tile's
+// area. Address nodes, road and building ways, building relations and area
+// relations are counted. Zone relations and translation relations are
+// excluded: zones are few, large, and mostly independent of a tile's area,
+// and translations are one global stream, so counting them in every tile would
+// only make the split depend on data a tile cannot shed.
+func (c Counts) Work() int64 {
+	return c.AddressNodes + c.RoadWays + c.BuildingWays +
+		c.BuildingRelations + c.AreaRelations
 }
 
 // IsAddressBuilding reports whether tags describe an addressable building:

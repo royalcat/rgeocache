@@ -35,7 +35,10 @@ func (emptySource) RelationPolygon(*osm.Relation) (orb.MultiPolygon, error) {
 
 func (emptySource) NodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) error { return nil }
 
-func (emptySource) Counts() osmrepo.Counts         { return osmrepo.Counts{} }
+func (emptySource) Counts() osmrepo.Counts { return osmrepo.Counts{} }
+func (emptySource) PlanTiles(osmrepo.TileOptions) ([]osmrepo.Tile, error) {
+	return nil, nil
+}
 func (emptySource) Metadata() osmrepo.Metadata     { return osmrepo.Metadata{} }
 func (emptySource) Stats() osmrepo.CoordCacheStats { return osmrepo.CoordCacheStats{} }
 func (emptySource) Close() error                   { return nil }

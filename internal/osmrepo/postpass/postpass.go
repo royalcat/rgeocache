@@ -118,6 +118,12 @@ type Repository struct {
 	// stages that ask do not repeat it.
 	countsOnce sync.Once
 	counts     osmrepo.Counts
+	countsErr  error
+
+	// planCounts caches the per-tile counts of PlanTiles by bbox, including
+	// failures, so a plan never counts the same tile twice.
+	planMu     sync.Mutex
+	planCounts map[string]tileCount
 
 	// polys holds the geometry of the relations yielded by the current
 	// IterRelations call. Workers resolve it through RelationPolygon, possibly

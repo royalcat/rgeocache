@@ -4,15 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
+	"github.com/paulmach/orb"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
 // Counts implements osmrepo.Repository. It answers one SQL statement holding a
 // filtered count(*) subquery per classified stream, so the endpoint runs one
 // aggregate over the configured bbox. The result is cached, including a failure:
-// a failed count is logged once and reported as zero, because counts only feed
+// a failed count is logged once and reported as zero, because counts feed
 // progress output and must never fail generation.
 //
 // The statement can be expensive on the public instance: every subquery is a
@@ -28,19 +30,88 @@ import (
 // add that subquery if it ever matters. Translation relations have no spatial
 // column and are counted globally, matching the iterator.
 func (r *Repository) Counts() osmrepo.Counts {
+	counts, _ := r.cachedCounts()
+	return counts
+}
+
+// cachedCounts runs the root count once. The error is kept next to the zero
+// result so PlanTiles can fail on a broken count while Counts keeps its
+// progress-only contract.
+func (r *Repository) cachedCounts() (osmrepo.Counts, error) {
 	r.countsOnce.Do(func() {
-		counts, err := r.loadCounts(context.Background())
+		counts, err := r.loadCountsAt(context.Background(), r.bbox, true)
 		if err != nil {
+			r.countsErr = err
 			r.logger.Warn("postpass: count query failed, reporting zero counts", "error", err)
 			return
 		}
 		r.counts = counts
 	})
-	return r.counts
+	return r.counts, r.countsErr
+}
+
+// PlanTiles implements osmrepo.Repository. It splits Config.BBox into tiles
+// whose approximate workload (osmrepo.Counts.Work) fits TileOptions.
+//
+// Every candidate tile is measured with a count query for that bbox. The root
+// bbox reuses the Counts once-cache, and child results are cached per bbox, so
+// a plan never counts the same tile twice. Child counts deliberately omit the
+// global translation stream: translations are one repository-wide stream (and
+// excluded from Work anyway), so repeating the global query for every tile
+// would only add cost.
+//
+// Unlike Counts, which reports zero on a failed query, PlanTiles returns the
+// error: a plan built from silently zero counts would put the whole area in one
+// tile.
+func (r *Repository) PlanTiles(opts osmrepo.TileOptions) ([]osmrepo.Tile, error) {
+	return osmrepo.PlanTiles(r.bbox, opts, func(b orb.Bound) (osmrepo.Counts, error) {
+		return r.countTile(b)
+	})
+}
+
+// tileCount is one cached plan count, including a failure so a plan does not
+// retry a tile the endpoint rejected.
+type tileCount struct {
+	counts osmrepo.Counts
+	err    error
+}
+
+// countTile measures one candidate tile, caching the result per bbox.
+func (r *Repository) countTile(b orb.Bound) (osmrepo.Counts, error) {
+	if b == r.bbox {
+		return r.cachedCounts()
+	}
+
+	key := countKey(b)
+	r.planMu.Lock()
+	cached, ok := r.planCounts[key]
+	r.planMu.Unlock()
+	if ok {
+		return cached.counts, cached.err
+	}
+
+	counts, err := r.loadCountsAt(context.Background(), b, false)
+
+	r.planMu.Lock()
+	if r.planCounts == nil {
+		r.planCounts = make(map[string]tileCount)
+	}
+	r.planCounts[key] = tileCount{counts: counts, err: err}
+	r.planMu.Unlock()
+	return counts, err
+}
+
+// countKey identifies a tile bbox in the plan count cache. FormatFloat with
+// -1 precision round-trips every finite float64 exactly.
+func countKey(b orb.Bound) string {
+	return strconv.FormatFloat(b.Min.X(), 'g', -1, 64) + "," +
+		strconv.FormatFloat(b.Min.Y(), 'g', -1, 64) + "," +
+		strconv.FormatFloat(b.Max.X(), 'g', -1, 64) + "," +
+		strconv.FormatFloat(b.Max.Y(), 'g', -1, 64)
 }
 
 // countsRow is the single row the counts query returns. Column names match the
-// aliases produced by countsSQL.
+// aliases produced by countsSQLFor.
 type countsRow struct {
 	AddressNodes         int64 `json:"address_nodes"`
 	RoadWays             int64 `json:"road_ways"`
@@ -51,9 +122,10 @@ type countsRow struct {
 	TranslationRelations int64 `json:"translation_relations"`
 }
 
-// loadCounts runs the counts query and converts its row.
-func (r *Repository) loadCounts(ctx context.Context) (osmrepo.Counts, error) {
-	rows, err := r.query(ctx, r.countsSQL())
+// loadCountsAt runs the counts query for b and converts its row. A failed
+// query is returned as an error; callers decide whether to report zero.
+func (r *Repository) loadCountsAt(ctx context.Context, b orb.Bound, includeTranslations bool) (osmrepo.Counts, error) {
+	rows, err := r.query(ctx, r.countsSQLFor(b, includeTranslations))
 	if err != nil {
 		return osmrepo.Counts{}, err
 	}
@@ -78,17 +150,19 @@ func (r *Repository) loadCounts(ctx context.Context) (osmrepo.Counts, error) {
 	}, nil
 }
 
-// countsSQL builds the one-statement counts query. Every subquery reuses the
-// predicates of the corresponding iterator, with geom && in place of the exact
-// ST_Intersects; see Counts for the approximation. The translation subquery is
-// only included when Config.Locale is set, exactly like the iterator, and is
-// replaced by a literal zero otherwise. The endpoint rejects a trailing
-// semicolon, so the statement does not end with one.
-func (r *Repository) countsSQL() string {
-	env := envelopeExpr(r.bbox)
+// countsSQLFor builds the one-statement counts query for b. Every subquery
+// reuses the predicates of the corresponding iterator, with geom && in place of
+// the exact ST_Intersects; see Counts for the approximation. The translation
+// subquery is global and only included when includeTranslations is set and
+// Config.Locale is non-empty; without a locale it is a literal zero, and tile
+// planning omits it because every tile would repeat the same global count. The
+// endpoint rejects a trailing semicolon, so the statement does not end with
+// one.
+func (r *Repository) countsSQLFor(b orb.Bound, includeTranslations bool) string {
+	env := envelopeExpr(b)
 
 	translations := "SELECT 0"
-	if r.locale != "" {
+	if includeTranslations && r.locale != "" {
 		translations = "SELECT count(*) FROM planet_osm_rels\n" +
 			"  WHERE tags->>'type' IN ('associatedStreet','route')\n" +
 			"    AND tags ? 'name'\n" +
@@ -145,18 +219,18 @@ func (r *Repository) countsSQL() string {
 		{"translation_relations", translations},
 	}
 
-	var b strings.Builder
-	b.WriteString("SELECT")
+	var query strings.Builder
+	query.WriteString("SELECT")
 	for i, sub := range subqueries {
 		if i == 0 {
-			b.WriteString("\n       (")
+			query.WriteString("\n       (")
 		} else {
-			b.WriteString(",\n       (")
+			query.WriteString(",\n       (")
 		}
-		b.WriteString(sub.sql)
-		b.WriteString(") AS ")
-		b.WriteString(sub.column)
+		query.WriteString(sub.sql)
+		query.WriteString(") AS ")
+		query.WriteString(sub.column)
 	}
-	b.WriteString("\n")
-	return b.String()
+	query.WriteString("\n")
+	return query.String()
 }

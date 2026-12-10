@@ -529,7 +529,7 @@ func TestQueriesHaveNoTrailingSemicolon(t *testing.T) {
 		"polygon ways":  repo.polygonWaysSQL(0),
 		"relations":     repo.relationGeometrySQL(0),
 		"localizations": repo.relationLocalizationSQL(0),
-		"counts":        repo.countsSQL(),
+		"counts":        repo.countsSQLFor(repo.bbox, true),
 	}
 	for name, query := range queries {
 		if strings.HasSuffix(strings.TrimSpace(query), ";") {

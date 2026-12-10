@@ -28,14 +28,12 @@ import (
 	"github.com/royalcat/rgeocache/internal/diskcheck"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 	"github.com/royalcat/rgeocache/internal/osmrepo/overpass"
-	"github.com/royalcat/rgeocache/internal/osmrepo/pbf"
 	"github.com/royalcat/rgeocache/internal/osmrepo/postpass"
 	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/royalcat/rgeocache/internal/stats"
 	"github.com/royalcat/rgeocache/internal/telemetry"
 	"github.com/royalcat/rgeocache/server"
 	"github.com/sirupsen/logrus"
-	"golang.org/x/exp/mmap"
 
 	_ "net/http/pprof"
 
@@ -44,7 +42,15 @@ import (
 )
 
 func main() {
-	app := &cli.Command{
+	if err := newApp().Run(context.Background(), os.Args); err != nil {
+		stdlog.Fatal(err)
+	}
+}
+
+// newApp builds the CLI. It is a function so tests can run commands with
+// captured writers.
+func newApp() *cli.Command {
+	return &cli.Command{
 		Name:                  "rgeocache",
 		Description:           "Reverse geocoder with pregenerated cache",
 		EnableShellCompletion: true,
@@ -272,6 +278,28 @@ func main() {
 						Name:  "date-created",
 						Usage: "creation timestamp for the cache metadata (RFC3339); defaults to $SOURCE_DATE_EPOCH, then the current time. Pin it for a byte-reproducible cache",
 					},
+					&cli.BoolFlag{
+						Name:  "plan-tiles",
+						Usage: "print a JSON tile plan for the selected source instead of generating a cache",
+					},
+					&cli.Int64Flag{
+						Name:        "plan-max-elements",
+						Value:       osmrepo.DefaultTileMaxElements,
+						DefaultText: "1000000",
+						Usage:       "maximum workload (address nodes, ways and area/building relations) of one tile before the planner splits it",
+					},
+					&cli.IntFlag{
+						Name:        "plan-max-depth",
+						Value:       osmrepo.DefaultMaxTileDepth,
+						DefaultText: strconv.Itoa(osmrepo.DefaultMaxTileDepth),
+						Usage:       "maximum quadrant recursion depth of the tile plan (1..16)",
+					},
+					&cli.Float64Flag{
+						Name:        "plan-min-span",
+						Value:       osmrepo.DefaultMinTileSpan,
+						DefaultText: strconv.FormatFloat(osmrepo.DefaultMinTileSpan, 'f', -1, 64),
+						Usage:       "minimum tile span in degrees; a tile at or below it is not split",
+					},
 				},
 				Action: generate,
 			},
@@ -320,11 +348,6 @@ func main() {
 			},
 		},
 	}
-
-	if err := app.Run(context.Background(), os.Args); err != nil {
-		stdlog.Fatal(err)
-	}
-
 }
 
 func analyze(ctx context.Context, cmd *cli.Command) error {
@@ -334,6 +357,9 @@ func analyze(ctx context.Context, cmd *cli.Command) error {
 }
 
 func generate(ctx context.Context, cmd *cli.Command) error {
+	if cmd.Bool("plan-tiles") {
+		return planTiles(ctx, cmd)
+	}
 	if !cmd.IsSet("output") && !cmd.IsSet("output-v2") {
 		return fmt.Errorf("either 'output' or 'output-v2' must be set")
 	}
@@ -383,10 +409,7 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 	defer progressTracker.Close()
 	routeLogsToProgress(progressTracker)
 
-	preferredLocalization := cmd.String("preferred-localization")
-	if preferredLocalization == "official" {
-		preferredLocalization = ""
-	}
+	preferredLocalization := preferredSourceLocale(cmd)
 
 	version := cmd.Int("version")
 
@@ -440,49 +463,7 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 		defer pprof.StopCPUProfile()
 	}
 
-	postpassFlags := make([]string, 0, 4)
-	for _, name := range []string{"postpass-url", "postpass-page-size", "postpass-timeout", "postpass-max-retries"} {
-		if cmd.IsSet(name) {
-			postpassFlags = append(postpassFlags, name)
-		}
-	}
-	overpassFlags := make([]string, 0, 8)
-	for _, name := range []string{
-		"overpass-url",
-		"overpass-header",
-		"overpass-timeout",
-		"overpass-query-timeout",
-		"overpass-maxsize",
-		"overpass-max-retries",
-		"overpass-zone-sample-grid",
-		"overpass-zone-margin",
-	} {
-		if cmd.IsSet(name) {
-			overpassFlags = append(overpassFlags, name)
-		}
-	}
-	plan, err := selectSource(sourceOptions{
-		Inputs:                 cmd.StringSlice("input"),
-		PostpassBBoxSet:        cmd.IsSet("postpass-bbox"),
-		PostpassBBox:           cmd.String("postpass-bbox"),
-		PostpassFlags:          postpassFlags,
-		PostpassURL:            cmd.String("postpass-url"),
-		PostpassPageSize:       cmd.Int("postpass-page-size"),
-		PostpassTimeout:        cmd.Duration("postpass-timeout"),
-		PostpassMaxRetries:     cmd.Int("postpass-max-retries"),
-		OverpassBBoxSet:        cmd.IsSet("overpass-bbox"),
-		OverpassBBox:           cmd.String("overpass-bbox"),
-		OverpassFlags:          overpassFlags,
-		OverpassURL:            cmd.String("overpass-url"),
-		OverpassHeaders:        cmd.StringSlice("overpass-header"),
-		OverpassTimeout:        cmd.Duration("overpass-timeout"),
-		OverpassQueryTimeout:   cmd.Duration("overpass-query-timeout"),
-		OverpassMaxSize:        cmd.Int64("overpass-maxsize"),
-		OverpassMaxRetries:     cmd.Int("overpass-max-retries"),
-		OverpassZoneSampleGrid: cmd.Int("overpass-zone-sample-grid"),
-		OverpassZoneMargin:     cmd.Float64("overpass-zone-margin"),
-		Locale:                 preferredLocalization,
-	})
+	plan, err := selectSource(sourceOptionsFromCommand(cmd, preferredLocalization))
 	if err != nil {
 		return err
 	}
@@ -493,75 +474,15 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 		log.Error("Error tuning gc", "error", err)
 	}
 
-	var repo osmrepo.Repository
-	if plan.Postpass != nil {
-		log.Info("Input source",
-			"source", "postpass",
-			"endpoint", endpointHost(plan.Postpass.URL),
-			"bbox", plan.Postpass.BBox,
-			"page_size", plan.Postpass.PageSize,
-			"locale", plan.Postpass.Locale,
-		)
-		postpassRepo, err := postpass.New(*plan.Postpass)
-		if err != nil {
+	if len(plan.Inputs) > 0 && !cmd.Bool("skip-disk-check") {
+		if err := checkDiskSpace(log, plan.Inputs, spoolDir, v2Path); err != nil {
 			return err
 		}
-		repo = postpassRepo
-	} else if plan.Overpass != nil {
-		log.Info("Input source",
-			"source", "overpass",
-			"endpoint", endpointHost(plan.Overpass.URL),
-			"headers", len(plan.Overpass.Headers),
-			"bbox", plan.Overpass.BBox,
-			"timeout", plan.Overpass.Timeout,
-			"query_timeout", plan.Overpass.QueryTimeout,
-			"maxsize", plan.Overpass.MaxSize,
-			"zone_sample_grid", plan.Overpass.ZoneSampleGrid,
-			"zone_margin", plan.Overpass.ZoneMarginDegrees,
-			"locale", plan.Overpass.Locale,
-		)
-		overpassRepo, err := overpass.New(*plan.Overpass)
-		if err != nil {
-			return err
-		}
-		repo = overpassRepo
-	} else {
-		inputs := plan.Inputs
-		log.Info("Input maps", "maps", inputs)
+	}
 
-		if !cmd.Bool("skip-disk-check") {
-			if err := checkDiskSpace(log, inputs, spoolDir, v2Path); err != nil {
-				return err
-			}
-		}
-
-		inputsReaders := make([]io.ReaderAt, 0, len(inputs))
-		openStage := progressTracker.Counter("open OSM data", 0, progress.Bytes)
-		defer openStage.Done()
-		var totalInputBytes int64
-		for _, input := range inputs {
-			file, err := mmap.Open(input)
-			if err != nil {
-				return err
-			}
-			defer file.Close()
-			totalInputBytes += int64(file.Len())
-			inputsReaders = append(inputsReaders, &countingReaderAt{ReaderAt: file, add: openStage.Add})
-		}
-		openStage.SetTotal(totalInputBytes)
-
-		osmdb, err := osmpbfdb.OpenMultiDB(inputsReaders, osmpbfdb.Config{
-			SkipInfo:  true,
-			CacheType: osmpbfdb.CacheTypeWeak,
-
-			CoordCacheBytes:  coordCacheBytes(cmd.Int("osm-cache-mb")),
-			CoordCachePolicy: osmpbfdb.CoordCachePolicy(cmd.String("osm-cache-policy")),
-		})
-		openStage.Done()
-		if err != nil {
-			return err
-		}
-		repo = pbf.New(osmdb)
+	repo, err := openSourceRepository(plan, cmd, progressTracker)
+	if err != nil {
+		return err
 	}
 	defer func() { _ = repo.Close() }()
 
