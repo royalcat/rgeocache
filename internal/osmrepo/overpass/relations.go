@@ -21,10 +21,10 @@ import (
 var localePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // IterRelations implements osmrepo.Repository. It yields the classified
-// geometry relations the generator consumes, the admin and place relations
-// discovered around the bbox, and, when Config.Locale is set, the
-// name-translation relations, ascending by relation id and at most once per
-// id.
+// building and area relations the generator consumes and, when Config.Locale
+// is set, the name-translation relations, ascending by relation id and at most
+// once per id. Zones have their own stream in IterZones and are not returned
+// here unless the same relation also classifies as a building or an area.
 //
 // The geometry of every geometry relation is recorded before the relation is
 // yielded, so RelationPolygon can serve the workers that consume it. A single
@@ -47,15 +47,49 @@ func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
 	}
 }
 
-// RelationPolygon implements osmrepo.Repository. It returns the geometry
-// assembled for a relation by the relation scan. Translation relations and
-// unknown ids report osmrepo.ErrNotFound.
+// IterZones implements osmrepo.Repository. It yields the admin and place zones
+// discovered around the bbox, ascending by relation id and at most once per id,
+// with their assembled polygons. Zone discovery is separate from the bbox
+// geometry query because a zone that contains the bbox may have no member way
+// inside it.
 //
-// Every call returns a copy. The generator simplifies zone polygons in place
-// (simplify.DouglasPeucker rewrites the ring buffers), and the scan is cached
-// and replayed for the parse pass, so handing out the stored slices would let
-// the fill-cache pass mutate the geometry the parse pass sees. A copy also
-// makes concurrent worker calls independent.
+// The zone scan is cached and replayed like the relation scan. A zone whose
+// member ways are missing or whose rings do not close is logged and skipped.
+// HTTP, response-level and timestamp errors end the iteration and are yielded
+// as the second value.
+func (r *Repository) IterZones() iter.Seq2[osmrepo.Zone, error] {
+	return func(yield func(osmrepo.Zone, error) bool) {
+		zones, err := r.zoneScan()
+		if err != nil {
+			yield(osmrepo.Zone{}, err)
+			return
+		}
+		for _, zone := range zones {
+			if !yield(zone, nil) {
+				return
+			}
+		}
+	}
+}
+
+// zoneScan runs the zone discovery and fetch queries once and replays their
+// result. A failed scan is cached and replayed too, so a later call cannot
+// succeed where the first failed.
+func (r *Repository) zoneScan() ([]osmrepo.Zone, error) {
+	r.zoneOnce.Do(func() {
+		r.zoneList, r.zoneErr = r.loadZones(context.Background())
+	})
+	return r.zoneList, r.zoneErr
+}
+
+// RelationPolygon implements osmrepo.Repository. It returns the geometry
+// assembled for a relation by the relation scan. Translation relations, zone
+// relations (which carry their polygon in Zone.Polygon) and unknown ids report
+// osmrepo.ErrNotFound.
+//
+// Every call returns a copy: the scan is cached and replayed, and a copy keeps
+// a caller that edits a polygon from changing the geometry a later call sees.
+// A copy also makes concurrent worker calls independent.
 func (r *Repository) RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, error) {
 	if rel == nil {
 		return nil, osmrepo.ErrNotFound
@@ -96,14 +130,10 @@ func (r *Repository) relationScan() ([]osmrepo.Relation, error) {
 	return r.relList, r.relErr
 }
 
-// loadRelations reads the geometry, zone and translation relations and merges
-// them into one id-ordered slice.
+// loadRelations reads the geometry and translation relations and merges them
+// into one id-ordered slice. Zones are scanned separately by loadZones.
 func (r *Repository) loadRelations(ctx context.Context) ([]osmrepo.Relation, error) {
 	geometry, err := r.loadGeometryRelations(ctx)
-	if err != nil {
-		return nil, err
-	}
-	zones, err := r.loadZoneRelations(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +141,7 @@ func (r *Repository) loadRelations(ctx context.Context) ([]osmrepo.Relation, err
 	if err != nil {
 		return nil, err
 	}
-	return mergeRelations(mergeRelations(geometry, zones), translations), nil
+	return mergeRelations(geometry, translations), nil
 }
 
 // loadGeometryRelations reads the geometry relations and assembles and records
@@ -148,11 +178,12 @@ func (r *Repository) loadGeometryRelations(ctx context.Context) ([]osmrepo.Relat
 	return relations, nil
 }
 
-// loadZoneRelations discovers the admin and place zone relations around the
-// bbox and assembles and records the polygon of each one. Zone discovery is
-// separate from the bbox geometry query because a zone that contains the bbox
-// may have no member way inside it.
-func (r *Repository) loadZoneRelations(ctx context.Context) ([]osmrepo.Relation, error) {
+// loadZones discovers the admin and place zone relations around the bbox and
+// assembles the polygon of each one. Zone discovery is separate from the bbox
+// geometry query because a zone that contains the bbox may have no member way
+// inside it. The fetch may answer in any order, so the result is sorted by
+// relation id before it is cached.
+func (r *Repository) loadZones(ctx context.Context) ([]osmrepo.Zone, error) {
 	ids, err := r.discoverZoneIDs(ctx)
 	if err != nil {
 		return nil, err
@@ -171,23 +202,38 @@ func (r *Repository) loadZoneRelations(ctx context.Context) ([]osmrepo.Relation,
 		return nil, err
 	}
 
-	relations := make([]osmrepo.Relation, 0, len(candidates))
+	zones := make([]osmrepo.Zone, 0, len(candidates))
 	for _, rel := range candidates {
-		kinds := osmrepo.ClassifyRelation(rel.Tags)
 		// The fetch is by id, so it can serve a relation that stopped
 		// classifying between discovery and fetch. Keep only actual zones.
-		if !kinds.Has(osmrepo.RelationZone) {
+		kind, ok := osmrepo.ClassifyZone(rel.Tags)
+		if !ok {
 			continue
 		}
 		poly, ok := r.buildRelationPolygon(rel, ways)
 		if !ok {
 			continue
 		}
-		r.storePolygon(rel.ID, poly)
 
-		relations = append(relations, osmrepo.Relation{Object: rel, Kinds: kinds})
+		zones = append(zones, osmrepo.Zone{
+			ID:      int64(rel.ID),
+			Kind:    kind,
+			Tags:    rel.Tags,
+			Polygon: poly,
+		})
 	}
-	return relations, nil
+
+	slices.SortFunc(zones, func(a, b osmrepo.Zone) int {
+		switch {
+		case a.ID < b.ID:
+			return -1
+		case a.ID > b.ID:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return zones, nil
 }
 
 // discoverZoneIDs returns the ids of the admin and place relations that can

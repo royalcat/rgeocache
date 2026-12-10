@@ -4,6 +4,7 @@ package pbf
 import (
 	"errors"
 	"iter"
+	"log/slog"
 	"slices"
 	"sync"
 
@@ -83,6 +84,41 @@ func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
 				continue
 			}
 			if !yield(osmrepo.Relation{Object: rel, Kinds: kinds}, nil) {
+				return
+			}
+		}
+	}
+}
+
+// IterZones yields the boundary and place zones of the database, in relation id
+// order, with their polygons assembled from the member ways. A zone whose
+// polygon cannot be assembled is logged and skipped.
+func (r *Repository) IterZones() iter.Seq2[osmrepo.Zone, error] {
+	return func(yield func(osmrepo.Zone, error) bool) {
+		for rel, err := range r.db.IterRelations() {
+			if err != nil {
+				yield(osmrepo.Zone{}, err)
+				return
+			}
+			if rel == nil {
+				continue
+			}
+			kind, ok := osmrepo.ClassifyZone(rel.Tags)
+			if !ok {
+				continue
+			}
+			poly, err := r.RelationPolygon(rel)
+			if err != nil {
+				slog.Default().Warn("skipping zone with unusable geometry",
+					"id", rel.ID, "name", rel.Tags.Find("name"), "error", err)
+				continue
+			}
+			if !yield(osmrepo.Zone{
+				ID:      int64(rel.ID),
+				Kind:    kind,
+				Tags:    rel.Tags,
+				Polygon: poly,
+			}, nil) {
 				return
 			}
 		}

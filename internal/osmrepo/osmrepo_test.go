@@ -392,3 +392,110 @@ func TestBuildPolygonReportsMissingNodes(t *testing.T) {
 
 var _ WayGetter = fakeWays{}
 var _ NodeCoordsGetter = fakeNodeCoords{}
+
+func TestClassifyZone(t *testing.T) {
+	cases := []struct {
+		name string
+		tags osm.Tags
+		kind ZoneKind
+		ok   bool
+	}{
+		{
+			name: "country",
+			tags: tags("type", "boundary", "boundary", "administrative", "admin_level", "2"),
+			kind: ZoneCountry,
+			ok:   true,
+		},
+		{
+			name: "region",
+			tags: tags("type", "boundary", "boundary", "administrative", "admin_level", "4"),
+			kind: ZoneRegion,
+			ok:   true,
+		},
+		{
+			name: "country precedence over place",
+			tags: tags("type", "boundary", "admin_level", "2", "place", "city"),
+			kind: ZoneCountry,
+			ok:   true,
+		},
+		{
+			name: "region precedence over place",
+			tags: tags("type", "multipolygon", "admin_level", "4", "place", "village"),
+			kind: ZoneRegion,
+			ok:   true,
+		},
+		{
+			name: "other admin level falls through to place",
+			tags: tags("type", "boundary", "admin_level", "5", "place", "city"),
+			kind: ZonePlace,
+			ok:   true,
+		},
+		{
+			name: "place city",
+			tags: tags("type", "multipolygon", "place", "city"),
+			kind: ZonePlace,
+			ok:   true,
+		},
+		{
+			name: "place town",
+			tags: tags("type", "multipolygon", "place", "town"),
+			kind: ZonePlace,
+			ok:   true,
+		},
+		{
+			name: "place village",
+			tags: tags("type", "boundary", "place", "village"),
+			kind: ZonePlace,
+			ok:   true,
+		},
+		{
+			name: "place hamlet",
+			tags: tags("type", "multipolygon", "place", "hamlet"),
+			kind: ZonePlace,
+			ok:   true,
+		},
+		{
+			name: "place isolated dwelling",
+			tags: tags("type", "multipolygon", "place", "isolated_dwelling"),
+			kind: ZonePlace,
+			ok:   true,
+		},
+		{
+			name: "place farm",
+			tags: tags("type", "multipolygon", "place", "farm"),
+			kind: ZonePlace,
+			ok:   true,
+		},
+		{
+			name: "missing type",
+			tags: tags("admin_level", "2", "place", "city"),
+		},
+		{
+			name: "wrong type",
+			tags: tags("type", "site", "admin_level", "2", "place", "city"),
+		},
+		{
+			name: "translation type",
+			tags: tags("type", "associatedStreet", "place", "city"),
+		},
+		{
+			name: "zone tags without admin or place",
+			tags: tags("type", "boundary", "boundary", "administrative", "name", "Nowhere"),
+		},
+		{
+			name: "other place value",
+			tags: tags("type", "multipolygon", "place", "suburb"),
+		},
+		{
+			name: "empty",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kind, ok := ClassifyZone(tc.tags)
+			if kind != tc.kind || ok != tc.ok {
+				t.Errorf("ClassifyZone = %v, %v; want %v, %v", kind, ok, tc.kind, tc.ok)
+			}
+		})
+	}
+}

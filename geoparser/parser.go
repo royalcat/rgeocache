@@ -8,12 +8,10 @@ import (
 
 	"github.com/fogleman/poissondisc"
 	cachemodel "github.com/royalcat/rgeocache/cachesaver/model"
-	"github.com/royalcat/rgeocache/geomodel"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 
 	"github.com/paulmach/orb"
 	"github.com/paulmach/orb/planar"
-	"github.com/paulmach/orb/simplify"
 	"github.com/paulmach/osm"
 )
 
@@ -28,19 +26,13 @@ func itemsOf(item parseItem) []parseItem {
 // parseItem is one batch of parse output: the points of one OSM object (or
 // relation member way) and the graph edges between them. Edge endpoints are
 // indexes into Points; the collector translates them to point occurrences.
-//
-// A batch can instead carry an administrative zone, which the collector
-// appends in input order.
 type parseItem struct {
 	Points []geoPoint
 	Edges  []edgeRef
-
-	// Region and Country carry a zone found in a boundary relation.
-	Region, Country *geomodel.Zone
 }
 
 func (i parseItem) empty() bool {
-	return len(i.Points) == 0 && len(i.Edges) == 0 && i.Region == nil && i.Country == nil
+	return len(i.Points) == 0 && len(i.Edges) == 0
 }
 
 // syntheticNodeKey marks a road point that was interpolated and has no OSM
@@ -289,9 +281,9 @@ func parseOneway(tags osm.Tags) uint8 {
 }
 
 // parseRelation applies the generator's relation precedence to a classified
-// relation: a fillable area wins over an addressable building, which wins over
-// a boundary zone. Translation-only relations are consumed by fillRelCache and
-// produce no points.
+// relation: a fillable area wins over an addressable building. Zones and
+// translation-only relations are consumed by fillRelCache and produce no
+// points.
 //
 // The old generator also handled type=building relations with route=road and a
 // national network as road sources. That path never fired on real data (OSM
@@ -311,30 +303,7 @@ func (f *GeoGen) parseRelation(rel osmrepo.Relation) []parseItem {
 	if rel.Kinds.Has(osmrepo.RelationBuilding) {
 		return pointsOnly(f.parseRelationBuilding(obj))
 	}
-	if rel.Kinds.Has(osmrepo.RelationZone) {
-		return f.parseRelationBoundary(obj)
-	}
 
-	return nil
-}
-
-// parseRelationBoundary turns a boundary=administrative relation into a region
-// or country zone. Places without that tag are border-tree-only (fillRelCache
-// indexes them) and produce no zone, matching the original generator.
-func (f *GeoGen) parseRelationBoundary(rel *osm.Relation) []parseItem {
-	if rel.Tags.Find("boundary") != "administrative" {
-		return nil
-	}
-	switch rel.Tags.Find("admin_level") {
-	case "4":
-		if zone := f.parseRelationRegion(rel); zone != nil {
-			return []parseItem{{Region: zone}}
-		}
-	case "2":
-		if zone := f.parseRelationCountry(rel); zone != nil {
-			return []parseItem{{Country: zone}}
-		}
-	}
 	return nil
 }
 
@@ -411,38 +380,6 @@ func (f *GeoGen) parseRelationArea(rel *osm.Relation, weight uint8) []geoPoint {
 		})
 	}
 	return out
-}
-
-func (f *GeoGen) parseRelationRegion(rel *osm.Relation) *geomodel.Zone {
-	return f.parseRelationZone(rel, "parseRelationRegion")
-}
-
-func (f *GeoGen) parseRelationCountry(rel *osm.Relation) *geomodel.Zone {
-	return f.parseRelationZone(rel, "parseRelationCountry")
-}
-
-// parseRelationZone builds the simplified polygon of a boundary relation, or
-// nil when the relation has no usable name or geometry.
-func (f *GeoGen) parseRelationZone(rel *osm.Relation, fn string) *geomodel.Zone {
-	log := f.log.With("func", fn, "type", "relation", "id", rel.ID)
-	name := f.localizedName(rel.Tags)
-	if name == "" {
-		return nil
-	}
-
-	poly, err := f.repo.RelationPolygon(rel)
-	if err != nil {
-		log.Error("Error building polygon", "error", err.Error())
-		return nil
-	}
-
-	poly = simplify.DouglasPeucker(0.01).MultiPolygon(poly)
-
-	return &geomodel.Zone{
-		Name:    name,
-		Bounds:  poly.Bound(),
-		Polygon: poly,
-	}
 }
 
 // maxPoissonCandidates bounds the Poisson-disc grid of one relation. The

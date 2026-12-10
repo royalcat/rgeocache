@@ -9,8 +9,7 @@
 // therefore reports every id as missing.
 //
 // IterRelations reads the boundary and multipolygon relations the generator
-// consumes (addressable buildings, industrial/quarry and protected areas), the
-// admin (admin_level 2/4) and place relations that feed the border trees, and,
+// consumes (addressable buildings, industrial/quarry and protected areas) and,
 // when Config.Locale is set, the associatedStreet and route relations that
 // carry name translations. Relation geometry is assembled from the member ways
 // returned by way(r); each assembled MultiPolygon is recorded before the
@@ -18,15 +17,18 @@
 // The relation scan is global for translations, so it runs once and is replayed
 // on later IterRelations calls instead of reissuing the queries.
 //
-// Zone relations are discovered separately from the bbox relation query: a
-// bbox filter misses a zone that contains the bbox but has no member inside it.
-// The scan samples is_in(lat,lon) over a ZoneSampleGrid x ZoneSampleGrid grid
-// of the bbox and also reads place-tagged relations from a bbox expanded by
-// ZoneMarginDegrees, then fetches the discovered relation ids once with their
-// member ways. Discovery failures fail the scan; the one exception is an
-// endpoint that rejects the documented area._ filter in the is_in query, which
-// is logged and tolerated because the place margin query still finds the
-// place-tagged zones. See isUnsupportedAreaSelect for the exact detection.
+// IterZones reads the admin (admin_level 2/4) and place relations that feed the
+// border trees and the zone output. Zone relations are discovered separately
+// from the bbox relation query: a bbox filter misses a zone that contains the
+// bbox but has no member inside it. The scan samples is_in(lat,lon) over a
+// ZoneSampleGrid x ZoneSampleGrid grid of the bbox and also reads place-tagged
+// relations from a bbox expanded by ZoneMarginDegrees, then fetches the
+// discovered relation ids once with their member ways. Discovery failures fail
+// the scan; the one exception is an endpoint that rejects the documented area._
+// filter in the is_in query, which is logged and tolerated because the place
+// margin query still finds the place-tagged zones. See isUnsupportedAreaSelect
+// for the exact detection. The zone scan has its own cache and replays on later
+// IterZones calls.
 //
 // The zone discovery queries assume standard Overpass QL support for
 // is_in(lat,lon), the area._ set filter, rel(pivot), out ids and rel(id:...).
@@ -178,6 +180,12 @@ type Repository struct {
 	relOnce sync.Once
 	relList []osmrepo.Relation
 	relErr  error
+
+	// Zone discovery is several queries and the generator calls IterZones
+	// once, so its result is cached as well.
+	zoneOnce sync.Once
+	zoneList []osmrepo.Zone
+	zoneErr  error
 
 	// polys holds the geometry of the relations from that scan. It is
 	// immutable once the scan completes, but reads race with the scan's

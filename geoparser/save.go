@@ -16,8 +16,8 @@ import (
 // are the point indexes in the spool, which is what edges reference.
 //
 // Batches arrive in input order, so the string ids it assigns, the order of the
-// records, the synthetic node keys and the order of the zones it collects are
-// all deterministic. Zones are only collected on the main stream (isMain).
+// records and the synthetic node keys are all deterministic. Zones are
+// collected by fillRelCache before the parse pass.
 func (f *GeoGen) collectWorker(items <-chan parseItem, sp *spool.Writer, table *strtab.Table, isMain bool) (err error) {
 	defer func() {
 		if err != nil {
@@ -33,13 +33,6 @@ func (f *GeoGen) collectWorker(items <-chan parseItem, sp *spool.Writer, table *
 	var synthSeq uint64
 	warned := false
 	for item := range items {
-		if item.Region != nil {
-			f.regions = append(f.regions, *item.Region)
-		}
-		if item.Country != nil {
-			f.countries = append(f.countries, *item.Country)
-		}
-
 		occurrences := int64(sp.NumPoints()) + int64(len(item.Points))
 		if occurrences > int64(math.MaxUint32) {
 			return fmt.Errorf("geoparser: point occurrences exceed the uint32 cache limit (%d); split the input into smaller regions", math.MaxUint32)

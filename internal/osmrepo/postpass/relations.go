@@ -30,10 +30,12 @@ var localePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // It cannot be filtered on p.tags->>'type': Postpass reads the relation type
 // into a flex variable, which removes it from the tags stored on the row.
 //
-// The category filters mirror the relation kinds the generator consumes:
-// countries and regions (admin_level 2/4), settlements, industrial/quarry
-// areas, protected areas and addressable building relations. The generator
-// applies its own finer filters, so a row is only a candidate here.
+// The category filters mirror the building and area relation kinds the
+// generator consumes: industrial/quarry areas, protected areas and addressable
+// building relations. Zones are read by IterZones with a query of their own, so
+// a zone-only relation is not returned here; a relation that is also a building
+// or area still is. The generator applies its own finer filters, so a row is
+// only a candidate here.
 //
 // The bbox is exact, not a scan hint: a bounding-box overlap alone would let a
 // relation whose polygon spans the antimeridian (Alaskan protected areas, for
@@ -44,11 +46,10 @@ var localePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // Only the fillable area relations are clipped to the envelope. Their polygon
 // drives the generator's Poisson area fill, which samples the polygon's
 // bounding box and keeps the points inside it, so an unclipped area that
-// merely touches the bbox would scatter points across the whole world. Admin
-// and place boundaries keep their full geometry because the border trees need
-// the whole polygon, and building relations keep theirs because the generator
-// only uses their centroid. The CASE returns the same column the query would
-// have returned without clipping; it is still WKB/base64 encoded.
+// merely touches the bbox would scatter points across the whole world.
+// Building relations keep their full geometry because the generator only uses
+// their centroid. The CASE returns the same column the query would have
+// returned without clipping; it is still WKB/base64 encoded.
 func (r *Repository) relationGeometrySQL(last int64) string {
 	env := envelopeExpr(r.bbox)
 	return "SELECT p.osm_id AS id,\n" +
@@ -64,11 +65,37 @@ func (r *Repository) relationGeometrySQL(last int64) string {
 		"  AND p.geom && " + env + "\n" +
 		"  AND ST_Intersects(p.geom, " + env + ")\n" +
 		"  AND (\n" +
-		"        p.tags->>'admin_level' IN ('2','4')\n" +
-		"     OR p.tags->>'place' IN ('city','town','village','hamlet','isolated_dwelling','farm')\n" +
-		"     OR p.tags->>'landuse' IN ('quarry','industrial')\n" +
+		"        p.tags->>'landuse' IN ('quarry','industrial')\n" +
 		"     OR p.tags->>'boundary' = 'protected_area'\n" +
 		"     OR (p.tags ? 'building' AND p.tags ? 'addr:housenumber' AND p.tags ? 'addr:street')\n" +
+		"  )\n" +
+		"  AND p.osm_id > " + strconv.FormatInt(last, 10) + "\n" +
+		"ORDER BY p.osm_id\n" +
+		"LIMIT " + strconv.Itoa(r.pageSize)
+}
+
+// zoneGeometrySQL selects one page of admin and place zone relations inside the
+// configured bbox, ordered and keyset-paginated by osm_id.
+//
+// Zone polygons are never clipped: the border trees need the whole polygon, so
+// a zone that contains the bbox without a member way inside it still classifies
+// every point correctly. The bbox stays exact for the same reason as the
+// geometry query: && bounds the GiST scan, ST_Intersects drops a mere bbox
+// overlap on the other side of the planet. County and region levels plus the
+// settlement place values mirror osmrepo.ClassifyZone; the classifier still
+// decides after the row is decoded.
+func (r *Repository) zoneGeometrySQL(last int64) string {
+	env := envelopeExpr(r.bbox)
+	return "SELECT p.osm_id AS id,\n" +
+		"       p.tags AS tags,\n" +
+		"       encode(ST_AsBinary(p.geom), 'base64') AS geom\n" +
+		"FROM postpass_polygon p\n" +
+		"WHERE p.osm_type = 'R'\n" +
+		"  AND p.geom && " + env + "\n" +
+		"  AND ST_Intersects(p.geom, " + env + ")\n" +
+		"  AND (\n" +
+		"        p.tags->>'admin_level' IN ('2','4')\n" +
+		"     OR p.tags->>'place' IN ('city','town','village','hamlet','isolated_dwelling','farm')\n" +
 		"  )\n" +
 		"  AND p.osm_id > " + strconv.FormatInt(last, 10) + "\n" +
 		"ORDER BY p.osm_id\n" +
@@ -120,11 +147,13 @@ func (r *Repository) RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, error
 	return poly, nil
 }
 
-// IterRelations yields the classified relations the generator needs, ordered by
-// relation id. Two keyset-paginated id-ordered streams are merged: geometry
-// relations from postpass_polygon and, when Config.Locale is set, name-
-// translation relations from planet_osm_rels. An id present in both is yielded
-// once, from the geometry stream.
+// IterRelations yields the classified building, area and translation relations,
+// ordered by relation id. Two keyset-paginated id-ordered streams are merged:
+// geometry relations from postpass_polygon and, when Config.Locale is set,
+// name-translation relations from planet_osm_rels. An id present in both is
+// yielded once, from the geometry stream. Zones have their own stream in
+// IterZones and are not returned here unless the same relation also classifies
+// as a building or an area.
 //
 // The geometry of every geometry relation is recorded before the relation is
 // yielded, so RelationPolygon can serve the workers that consume it. The map is
@@ -154,6 +183,51 @@ func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
 				continue
 			}
 			if !yield(osmrepo.Relation{Object: rel, Kinds: kinds}, nil) {
+				return
+			}
+		}
+	}
+}
+
+// IterZones yields the admin and place zones that intersect the configured
+// bbox, ordered by relation id, with their polygons. A row with malformed tags
+// or unusable geometry is logged and skipped, matching the other streams; a row
+// that cannot be decoded at all ends the iteration and is yielded as the second
+// value.
+func (r *Repository) IterZones() iter.Seq2[osmrepo.Zone, error] {
+	return func(yield func(osmrepo.Zone, error) bool) {
+		var last int64
+
+		for {
+			rows, err := r.query(context.Background(), r.zoneGeometrySQL(last))
+			if err != nil {
+				yield(osmrepo.Zone{}, err)
+				return
+			}
+			if len(rows) == 0 {
+				return
+			}
+
+			for _, raw := range rows {
+				zone, id, err := r.decodeZoneGeometry(raw)
+				if err != nil {
+					yield(osmrepo.Zone{}, err)
+					return
+				}
+				if id <= last {
+					yield(osmrepo.Zone{}, fmt.Errorf("postpass: zone ids did not advance: got %d after %d", id, last))
+					return
+				}
+				last = id
+				if zone == nil {
+					continue
+				}
+				if !yield(*zone, nil) {
+					return
+				}
+			}
+
+			if len(rows) < r.pageSize {
 				return
 			}
 		}
@@ -353,15 +427,7 @@ func (r *Repository) decodeRelationGeometry(raw json.RawMessage) (*osm.Relation,
 		return nil, row.ID, nil
 	}
 
-	// Postpass reads the relation type into a flex variable, so the tags
-	// stored in postpass_polygon never carry it. Restore the tag for every
-	// downstream consumer: parseRelation and cacheRel treat multipolygon and
-	// boundary alike, and parseRelationBuilding requires multipolygon. A row
-	// whose tags do carry a type (a future Postpass change) keeps it.
-	if tags.Find("type") == "" {
-		tags = append(tags, osm.Tag{Key: "type", Value: "multipolygon"})
-		sort.Slice(tags, func(i, j int) bool { return tags[i].Key < tags[j].Key })
-	}
+	tags = restoreRelationType(tags)
 
 	r.polysMu.Lock()
 	r.polys[row.ID] = poly
@@ -372,6 +438,62 @@ func (r *Repository) decodeRelationGeometry(raw json.RawMessage) (*osm.Relation,
 		Tags:    tags,
 		Visible: true,
 	}, row.ID, nil
+}
+
+// decodeZoneGeometry decodes one zone relation row. It returns the row's id even
+// when the zone is skipped (nil zone, already logged) so the caller can keep
+// paginating. Only a row that cannot be decoded at all is an error.
+func (r *Repository) decodeZoneGeometry(raw json.RawMessage) (*osmrepo.Zone, int64, error) {
+	var row relationRow
+	if err := json.Unmarshal(raw, &row); err != nil {
+		return nil, 0, fmt.Errorf("postpass: decode relation row: %w", err)
+	}
+
+	tags, err := decodeTags(row.Tags)
+	if err != nil {
+		r.logger.Warn("postpass: skipping zone with malformed tags", "id", row.ID, "error", err)
+		return nil, row.ID, nil
+	}
+	if row.Geom == nil || *row.Geom == "" {
+		r.logger.Warn("postpass: skipping zone without geometry", "id", row.ID)
+		return nil, row.ID, nil
+	}
+
+	poly, err := decodeRelationPolygon(*row.Geom)
+	if err != nil {
+		r.logger.Warn("postpass: skipping zone with unusable geometry", "id", row.ID, "error", err)
+		return nil, row.ID, nil
+	}
+
+	// postpass_polygon never stores the relation type; restore it before the
+	// shared classifier runs, exactly as the geometry stream does.
+	tags = restoreRelationType(tags)
+
+	kind, ok := osmrepo.ClassifyZone(tags)
+	if !ok {
+		return nil, row.ID, nil
+	}
+
+	return &osmrepo.Zone{
+		ID:      row.ID,
+		Kind:    kind,
+		Tags:    tags,
+		Polygon: poly,
+	}, row.ID, nil
+}
+
+// restoreRelationType restores the type tag Postpass reads into a flex variable
+// and therefore does not store in postpass_polygon tags. A row whose tags do
+// carry a type (a future Postpass change) keeps it. The geometry and zone
+// decoders and the generator all treat multipolygon and boundary alike, but
+// osmrepo.ClassifyZone and the building filter require some type tag.
+func restoreRelationType(tags osm.Tags) osm.Tags {
+	if tags.Find("type") != "" {
+		return tags
+	}
+	tags = append(tags, osm.Tag{Key: "type", Value: "multipolygon"})
+	sort.Slice(tags, func(i, j int) bool { return tags[i].Key < tags[j].Key })
+	return tags
 }
 
 // decodeRelationLocalization decodes one localization relation row. It carries

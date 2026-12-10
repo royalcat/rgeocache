@@ -134,13 +134,12 @@ const relationTypePattern = "^(boundary|multipolygon)$"
 const relationTypeFilter = `["type"~"` + relationTypePattern + `"]`
 
 // zoneAdminLevelFilter selects the admin levels that feed the border trees. It
-// mirrors the admin_level cases in osmrepo.ClassifyRelation; the two must stay
-// in sync.
+// mirrors the admin_level cases in osmrepo.ClassifyZone; the two must stay in
+// sync.
 const zoneAdminLevelFilter = `["admin_level"~"^(2|4)$"]`
 
 // zonePlaceFilter selects the place values that feed the border trees. It
-// mirrors the place cases in osmrepo.ClassifyRelation; the two must stay in
-// sync.
+// mirrors the place cases in osmrepo.ClassifyZone; the two must stay in sync.
 const zonePlaceFilter = `["place"~"^(city|town|village|hamlet|isolated_dwelling|farm)$"]`
 
 // relationsQuery selects the geometry relations the generator consumes inside
@@ -151,9 +150,8 @@ const zonePlaceFilter = `["place"~"^(city|town|village|hamlet|isolated_dwelling|
 // returns each member way with its ordered node ids and coordinates. Every
 // selector corresponds to an osmrepo.ClassifyRelation branch: addressable
 // building relations, industrial/quarry areas and protected areas. Admin and
-// place zones are discovered separately by loadZoneRelations, because a bbox
-// relation filter misses a zone that contains the bbox without a member inside
-// it.
+// place zones are discovered separately by loadZones, because a bbox relation
+// filter misses a zone that contains the bbox without a member inside it.
 func (r *Repository) relationsQuery() string {
 	bbox := r.bboxClause()
 	return r.queryPrefix() +

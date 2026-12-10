@@ -30,9 +30,12 @@ type Repository interface {
 	IterWays() iter.Seq2[Way, error]
 	// IterRelations yields the relevant relations, in source order.
 	IterRelations() iter.Seq2[Relation, error]
+	// IterZones yields the boundary and place zones the border trees and the
+	// zone output consume, in source order, with their assembled polygons.
+	IterZones() iter.Seq2[Zone, error]
 
 	// RelationPolygon returns the geometry of a relation yielded by
-	// IterRelations.
+	// IterRelations. Zones carry their polygon in Zone.Polygon instead.
 	RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, error)
 	// NodeCoords resolves the locations of ids into dst. dst must have room
 	// for every id. A missing node has Found == false and is not an error by
@@ -72,7 +75,8 @@ type RelationKind uint8
 
 const (
 	// RelationZone is a boundary or place whose polygon feeds the border
-	// trees (region or settlement).
+	// trees (region or settlement). The generator consumes zones from
+	// IterZones; on a relation this bit only classifies the source object.
 	RelationZone RelationKind = 1 << iota
 	// RelationBuilding is an addressable multipolygon building.
 	RelationBuilding
@@ -94,6 +98,56 @@ func (k RelationKinds) Has(kind RelationKind) bool { return uint8(k)&uint8(kind)
 type Relation struct {
 	Object *osm.Relation
 	Kinds  RelationKinds
+}
+
+// ZoneKind is the role a zone relation plays in the cache.
+type ZoneKind uint8
+
+const (
+	// ZoneCountry is an admin_level=2 boundary. It produces a country zone
+	// but is not indexed in a border tree.
+	ZoneCountry ZoneKind = iota
+	// ZoneRegion is an admin_level=4 boundary. It feeds the region border
+	// tree and produces a region zone.
+	ZoneRegion
+	// ZonePlace is a settlement place polygon. It feeds the place border
+	// tree and produces no zone.
+	ZonePlace
+)
+
+// Zone is one classified boundary or place relation with its assembled
+// polygon. Tags preserve name and name:<locale> so the generator can localize
+// the zone exactly as it localizes relation output.
+type Zone struct {
+	ID      int64
+	Kind    ZoneKind
+	Tags    osm.Tags
+	Polygon orb.MultiPolygon
+}
+
+// ClassifyZone returns the zone role of a relation's tags. Only boundary and
+// multipolygon relations can be zones. Administrative levels take precedence
+// over a settlement place tag, matching the generator's original order.
+func ClassifyZone(tags osm.Tags) (ZoneKind, bool) {
+	switch tags.Find("type") {
+	case "boundary", "multipolygon":
+	default:
+		return 0, false
+	}
+
+	switch tags.Find("admin_level") {
+	case "2":
+		return ZoneCountry, true
+	case "4":
+		return ZoneRegion, true
+	}
+
+	switch tags.Find("place") {
+	case "city", "town", "village", "hamlet", "isolated_dwelling", "farm":
+		return ZonePlace, true
+	}
+
+	return 0, false
 }
 
 // Counts are the approximate sizes of the classified streams. They feed
@@ -141,7 +195,9 @@ func ClassifyWay(tags osm.Tags) (kind WayKind, ok bool) {
 // ClassifyRelation returns every role a relation plays. Only boundary and
 // multipolygon relations can be zones, buildings or areas; associatedStreet and
 // route relations carry name translations. All applicable bits are set, so the
-// generator can apply its own precedence (area, then building, then zone).
+// generator can apply its own precedence (area, then building). Zone relations
+// are streamed separately by IterZones; the RelationZone bit stays for source
+// classification and tests.
 func ClassifyRelation(tags osm.Tags) RelationKinds {
 	var kinds RelationKinds
 
@@ -157,12 +213,7 @@ func ClassifyRelation(tags osm.Tags) RelationKinds {
 		if IsAddressBuilding(tags) {
 			kinds |= RelationKinds(RelationBuilding)
 		}
-		switch tags.Find("admin_level") {
-		case "2", "4":
-			kinds |= RelationKinds(RelationZone)
-		}
-		switch tags.Find("place") {
-		case "city", "town", "village", "hamlet", "isolated_dwelling", "farm":
+		if _, ok := ClassifyZone(tags); ok {
 			kinds |= RelationKinds(RelationZone)
 		}
 	case "associatedStreet", "route":

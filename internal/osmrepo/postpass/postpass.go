@@ -3,12 +3,13 @@
 //
 // IterAddressNodes reads postpass_point. IterWays merges postpass_line and
 // postpass_polygon, so every way carries the generator's exact OSM node ids and
-// coordinates. IterRelations reads the geometry relations the generator
-// consumes from postpass_polygon and records each polygon for RelationPolygon;
-// when Config.Locale is set it also reads name-translation relations from
-// planet_osm_rels, so relation geometry never has to be assembled from member
-// ways. Because ways carry their coordinates, NodeCoords reports every node as
-// missing; the generator never needs it.
+// coordinates. IterRelations reads the building and area relations the
+// generator consumes from postpass_polygon and records each polygon for
+// RelationPolygon; when Config.Locale is set it also reads name-translation
+// relations from planet_osm_rels, so relation geometry never has to be
+// assembled from member ways. IterZones reads admin and place zone relations
+// with their unclipped polygons. Because ways carry their coordinates,
+// NodeCoords reports every node as missing; the generator never needs it.
 //
 // Every stream is classified with the shared osmrepo rules before it is
 // yielded, so the generator sees the same way and relation kinds as it does

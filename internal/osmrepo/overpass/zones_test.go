@@ -55,7 +55,39 @@ func zoneIDElement(id int64) string {
 	return fmt.Sprintf(`{"type":"relation","id":%d}`, id)
 }
 
-func TestZoneDiscoveryAndRelationMerging(t *testing.T) {
+func collectZones(t *testing.T, repo *Repository) ([]osmrepo.Zone, error) {
+	t.Helper()
+	var zones []osmrepo.Zone
+	for zone, err := range repo.IterZones() {
+		if err != nil {
+			return zones, err
+		}
+		zones = append(zones, zone)
+	}
+	return zones, nil
+}
+
+func zoneIDs(zones []osmrepo.Zone) []int64 {
+	ids := make([]int64, len(zones))
+	for i, zone := range zones {
+		ids[i] = zone.ID
+	}
+	return ids
+}
+
+func equalZoneIDs(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestZoneDiscoveryAndDecoding(t *testing.T) {
 	var mu sync.Mutex
 	var requests []capturedRequest
 
@@ -82,7 +114,7 @@ func TestZoneDiscoveryAndRelationMerging(t *testing.T) {
 			if want := zoneFetchQL(901, 902, 903); req.data != want {
 				t.Errorf("fetch query =\n%s\nwant\n%s", req.data, want)
 			}
-			// Deliberately out of id order, to prove the merge sorts.
+			// Deliberately out of id order, to prove the scan sorts.
 			writeOverpass(t, w, testTimestamp,
 				relationElement(903,
 					`{"type":"multipolygon","place":"village","name":"Village"}`,
@@ -97,47 +129,31 @@ func TestZoneDiscoveryAndRelationMerging(t *testing.T) {
 				squareWay(602, 2, 2, 1),
 				squareWay(603, 3, 3, 1),
 			)
-		case strings.Contains(req.data, "out tags"):
-			writeOverpass(t, w, testTimestamp,
-				relationElement(700, `{"type":"route","route":"bus","name":"Route 1","name:ru":"Маршрут 1"}`))
 		default:
-			if req.data != wantRelationsQuery {
-				t.Errorf("geometry query =\n%s\nwant\n%s", req.data, wantRelationsQuery)
-			}
-			writeOverpass(t, w, testTimestamp,
-				relationElement(500,
-					`{"type":"multipolygon","building":"yes","addr:housenumber":"10","addr:street":"Main Street"}`,
-					memberElement("way", 501, "outer")),
-				squareWay(501, 1, 1, 1),
-			)
+			t.Errorf("unexpected query: %s", req.data)
+			writeOverpass(t, w, testTimestamp)
 		}
 	}))
 	defer srv.Close()
 
-	repo := newTestRepository(t, srv.URL, func(c *Config) {
-		c.Locale = "ru"
-		c.ZoneSampleGrid = 1
-	})
+	repo := newTestRepository(t, srv.URL, func(c *Config) { c.ZoneSampleGrid = 1 })
 
-	relations, err := collectRelations(t, repo)
+	zones, err := collectZones(t, repo)
 	if err != nil {
-		t.Fatalf("IterRelations: %v", err)
+		t.Fatalf("IterZones: %v", err)
 	}
-	wantIDs := []osm.RelationID{500, 700, 901, 902, 903}
-	if got := relationIDs(relations); !equalRelationIDs(got, wantIDs) {
-		t.Fatalf("relation ids = %v, want %v", got, wantIDs)
+	if got, want := zoneIDs(zones), []int64{901, 902, 903}; !equalZoneIDs(got, want) {
+		t.Fatalf("zone ids = %v, want %v", got, want)
 	}
 
 	mu.Lock()
-	if len(requests) != 5 {
-		t.Fatalf("got %d requests, want geometry, sample, margin, fetch and translation", len(requests))
+	if len(requests) != 3 {
+		t.Fatalf("got %d requests, want sample, margin and fetch", len(requests))
 	}
 	wantQueries := []string{
-		wantRelationsQuery,
 		wantZoneSampleCenterQuery,
 		wantZoneMarginQuery,
 		zoneFetchQL(901, 902, 903),
-		wantTranslationsQuery,
 	}
 	for i, want := range wantQueries {
 		if requests[i].data != want {
@@ -146,74 +162,52 @@ func TestZoneDiscoveryAndRelationMerging(t *testing.T) {
 	}
 	mu.Unlock()
 
-	byID := make(map[osm.RelationID]osmrepo.Relation, len(relations))
-	for _, rel := range relations {
-		byID[rel.Object.ID] = rel
+	wantKinds := []osmrepo.ZoneKind{
+		osmrepo.ZoneCountry,
+		osmrepo.ZonePlace,
+		osmrepo.ZonePlace,
 	}
-
-	wantKinds := map[osm.RelationID]osmrepo.RelationKinds{
-		500: osmrepo.RelationKinds(osmrepo.RelationBuilding),
-		700: osmrepo.RelationKinds(osmrepo.RelationTranslation),
-		901: osmrepo.RelationKinds(osmrepo.RelationZone),
-		902: osmrepo.RelationKinds(osmrepo.RelationZone | osmrepo.RelationArea | osmrepo.RelationBuilding),
-		903: osmrepo.RelationKinds(osmrepo.RelationZone),
-	}
-	for id, want := range wantKinds {
-		rel, ok := byID[id]
-		if !ok {
-			t.Fatalf("relation %d missing", id)
-		}
-		if rel.Kinds != want {
-			t.Errorf("relation %d kinds = %v, want %v", id, rel.Kinds, want)
-		}
-		if !rel.Object.Visible {
-			t.Errorf("relation %d is not visible", id)
+	for i, zone := range zones {
+		if zone.Kind != wantKinds[i] {
+			t.Errorf("zone %d kind = %v, want %v", zone.ID, zone.Kind, wantKinds[i])
 		}
 	}
 
-	if got := byID[901].Object.Tags.Find("name"); got != "Country" {
-		t.Errorf("relation 901 name = %q, want Country", got)
+	if got := zones[0].Tags.Find("name"); got != "Country" {
+		t.Errorf("zone 901 name = %q, want Country", got)
+	}
+	if got := zones[1].Tags.Find("name"); got != "Mixed Town" {
+		t.Errorf("zone 902 name = %q, want Mixed Town", got)
 	}
 
-	for id, wantBound := range map[osm.RelationID]orb.Bound{
+	for id, wantBound := range map[int64]orb.Bound{
 		901: {Min: orb.Point{1, 1}, Max: orb.Point{2, 2}},
 		902: {Min: orb.Point{2, 2}, Max: orb.Point{3, 3}},
 		903: {Min: orb.Point{3, 3}, Max: orb.Point{4, 4}},
 	} {
-		rel := byID[id]
-		poly, err := repo.RelationPolygon(rel.Object)
-		if err != nil {
-			t.Fatalf("RelationPolygon(%d): %v", id, err)
+		var zone osmrepo.Zone
+		for _, z := range zones {
+			if z.ID == id {
+				zone = z
+			}
 		}
-		if len(poly) != 1 || len(poly[0]) != 1 {
-			t.Fatalf("relation %d polygon = %d polygons with %d rings, want 1 with 1", id, len(poly), len(poly[0]))
+		if len(zone.Polygon) != 1 || len(zone.Polygon[0]) != 1 {
+			t.Fatalf("zone %d polygon = %d polygons with %d rings, want 1 with 1",
+				id, len(zone.Polygon), len(zone.Polygon[0]))
 		}
-		ring := poly[0][0]
+		ring := zone.Polygon[0][0]
 		if !ring.Closed() || len(ring) != 5 {
-			t.Errorf("relation %d outer ring is not a closed 5-point ring: %v", id, ring)
+			t.Errorf("zone %d outer ring is not a closed 5-point ring: %v", id, ring)
 		}
 		if got := ring.Bound(); got != wantBound {
-			t.Errorf("relation %d bound = %v, want %v", id, got, wantBound)
+			t.Errorf("zone %d bound = %v, want %v", id, got, wantBound)
 		}
 	}
 
-	// RelationPolygon returns copies for zone relations too: the parse pass
-	// simplifies the polygons in place and replays the cached scan.
-	zonePoly, err := repo.RelationPolygon(byID[901].Object)
-	if err != nil {
-		t.Fatalf("RelationPolygon(901): %v", err)
-	}
-	zonePoly[0][0][0] = orb.Point{-100, -100}
-	again, err := repo.RelationPolygon(byID[901].Object)
-	if err != nil {
-		t.Fatalf("second RelationPolygon(901): %v", err)
-	}
-	if got := again[0][0][0]; got != (orb.Point{1, 1}) {
-		t.Errorf("stored zone polygon changed to %v after mutating the returned copy", got)
-	}
-
-	if _, err := repo.RelationPolygon(byID[700].Object); !errors.Is(err, osmrepo.ErrNotFound) {
-		t.Errorf("RelationPolygon(translation) error = %v, want ErrNotFound", err)
+	// Zones carry their own polygon; RelationPolygon stays for buildings and
+	// areas.
+	if _, err := repo.RelationPolygon(&osm.Relation{ID: 901}); !errors.Is(err, osmrepo.ErrNotFound) {
+		t.Errorf("RelationPolygon(zone) error = %v, want ErrNotFound", err)
 	}
 }
 
@@ -249,8 +243,8 @@ func TestZoneSampleGridAndDedupe(t *testing.T) {
 	defer srv.Close()
 
 	repo := newTestRepository(t, srv.URL, func(c *Config) { c.ZoneSampleGrid = 3 })
-	if _, err := collectRelations(t, repo); err != nil {
-		t.Fatalf("IterRelations: %v", err)
+	if _, err := collectZones(t, repo); err != nil {
+		t.Fatalf("IterZones: %v", err)
 	}
 
 	mu.Lock()
@@ -294,26 +288,17 @@ func TestZoneDiscoveryWithoutIDsSkipsFetch(t *testing.T) {
 			writeOverpass(t, w, testTimestamp)
 			return
 		}
-		if req.data == wantRelationsQuery {
-			writeOverpass(t, w, testTimestamp,
-				relationElement(500,
-					`{"type":"multipolygon","building":"yes","addr:housenumber":"10","addr:street":"Main Street"}`,
-					memberElement("way", 501, "outer")),
-				squareWay(501, 1, 1, 1),
-			)
-			return
-		}
 		writeOverpass(t, w, testTimestamp)
 	}))
 	defer srv.Close()
 
 	repo := newTestRepository(t, srv.URL, func(c *Config) { c.ZoneSampleGrid = 1 })
-	relations, err := collectRelations(t, repo)
+	zones, err := collectZones(t, repo)
 	if err != nil {
-		t.Fatalf("IterRelations: %v", err)
+		t.Fatalf("IterZones: %v", err)
 	}
-	if got, want := relationIDs(relations), []osm.RelationID{500}; !equalRelationIDs(got, want) {
-		t.Fatalf("relation ids = %v, want %v", got, want)
+	if len(zones) != 0 {
+		t.Fatalf("got %d zones, want none", len(zones))
 	}
 
 	mu.Lock()
@@ -392,8 +377,8 @@ func TestZoneMarginQueryExpandsBBox(t *testing.T) {
 		c.ZoneSampleGrid = 1
 		c.ZoneMarginDegrees = 1
 	})
-	if _, err := collectRelations(t, repo); err != nil {
-		t.Fatalf("IterRelations: %v", err)
+	if _, err := collectZones(t, repo); err != nil {
+		t.Fatalf("IterZones: %v", err)
 	}
 
 	mu.Lock()
@@ -453,17 +438,16 @@ func TestZoneWithMissingMemberWayIsSkipped(t *testing.T) {
 		c.Logger = logger
 	})
 
-	relations, err := collectRelations(t, repo)
+	zones, err := collectZones(t, repo)
 	if err != nil {
-		t.Fatalf("IterRelations: %v", err)
+		t.Fatalf("IterZones: %v", err)
 	}
-	if got, want := relationIDs(relations), []osm.RelationID{911, 913}; !equalRelationIDs(got, want) {
-		t.Fatalf("relation ids = %v, want %v", got, want)
+	if got, want := zoneIDs(zones), []int64{911, 913}; !equalZoneIDs(got, want) {
+		t.Fatalf("zone ids = %v, want %v", got, want)
 	}
-	for _, rel := range relations {
-		poly, err := repo.RelationPolygon(rel.Object)
-		if err != nil || len(poly) != 1 {
-			t.Errorf("RelationPolygon(%d) = %v, %v; want a polygon", rel.Object.ID, poly, err)
+	for _, zone := range zones {
+		if len(zone.Polygon) != 1 {
+			t.Errorf("zone %d polygon = %v, want a polygon", zone.ID, zone.Polygon)
 		}
 	}
 
@@ -520,15 +504,15 @@ func TestZoneSampleUnsupportedAreaFilter(t *testing.T) {
 		c.Logger = logger
 	})
 
-	relations, err := collectRelations(t, repo)
+	zones, err := collectZones(t, repo)
 	if err != nil {
-		t.Fatalf("IterRelations: %v", err)
+		t.Fatalf("IterZones: %v", err)
 	}
-	if got, want := relationIDs(relations), []osm.RelationID{901}; !equalRelationIDs(got, want) {
-		t.Fatalf("relation ids = %v, want %v", got, want)
+	if got, want := zoneIDs(zones), []int64{901}; !equalZoneIDs(got, want) {
+		t.Fatalf("zone ids = %v, want %v", got, want)
 	}
-	if _, err := repo.RelationPolygon(relations[0].Object); err != nil {
-		t.Errorf("RelationPolygon(901): %v", err)
+	if len(zones[0].Polygon) != 1 {
+		t.Errorf("zone 901 polygon = %v, want a polygon", zones[0].Polygon)
 	}
 
 	mu.Lock()
@@ -572,7 +556,7 @@ func TestZoneSampleErrorFailsScan(t *testing.T) {
 	})
 
 	for i := 0; i < 2; i++ {
-		_, err := collectRelations(t, repo)
+		_, err := collectZones(t, repo)
 		if err == nil || !strings.Contains(err.Error(), "discover zones") {
 			t.Fatalf("call %d: error = %v, want a zone discovery error", i+1, err)
 		}
@@ -586,8 +570,8 @@ func TestZoneSampleErrorFailsScan(t *testing.T) {
 	if marginCalls != 0 {
 		t.Errorf("got %d margin queries, want none after a fatal sample error", marginCalls)
 	}
-	if requests != 2 {
-		t.Errorf("got %d requests, want 2 (the failed scan is cached and replayed)", requests)
+	if requests != 1 {
+		t.Errorf("got %d requests, want 1 (the failed scan is cached and replayed)", requests)
 	}
 }
 
@@ -599,9 +583,10 @@ func TestZoneDiscoveryTimestampChange(t *testing.T) {
 		failOn   func(string) bool
 		requests int
 	}{
-		// The first response pins the snapshot, so a "main" change can only
-		// be observed by a later request; sample, margin and fetch each
-		// follow the already-pinned main query.
+		// The first response pins the snapshot, so a change can only be
+		// observed by a later request. The zone scan is sample, margin,
+		// fetch; a changed sample timestamp becomes the pin and the margin
+		// query rejects it.
 		{
 			name:     "sample",
 			failOn:   func(ql string) bool { return strings.Contains(ql, "is_in(") },
@@ -612,12 +597,12 @@ func TestZoneDiscoveryTimestampChange(t *testing.T) {
 			failOn: func(ql string) bool {
 				return strings.Contains(ql, "out ids") && !strings.Contains(ql, "is_in(")
 			},
-			requests: 3,
+			requests: 2,
 		},
 		{
 			name:     "fetch",
 			failOn:   func(ql string) bool { return strings.Contains(ql, "rel(id:") },
-			requests: 4,
+			requests: 3,
 		},
 	}
 
@@ -650,7 +635,7 @@ func TestZoneDiscoveryTimestampChange(t *testing.T) {
 				c.ZoneMarginDegrees = -1
 			})
 
-			_, err := collectRelations(t, repo)
+			_, err := collectZones(t, repo)
 			if err == nil || !strings.Contains(err.Error(), "timestamp changed") {
 				t.Fatalf("error = %v, want a timestamp change error", err)
 			}
@@ -693,15 +678,15 @@ func TestZoneScanTimestampChangeAgainstEarlierStream(t *testing.T) {
 	if _, err := collectNodes(t, repo); err != nil {
 		t.Fatalf("IterAddressNodes: %v", err)
 	}
-	_, err := collectRelations(t, repo)
+	_, err := collectZones(t, repo)
 	if err == nil || !strings.Contains(err.Error(), "timestamp changed") {
-		t.Fatalf("error = %v, want a timestamp change error from the main relation query", err)
+		t.Fatalf("error = %v, want a timestamp change error from the first zone query", err)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
 	if requests != 2 {
-		t.Errorf("got %d requests, want the address query and the failing main relation query", requests)
+		t.Errorf("got %d requests, want the address query and the failing zone sample query", requests)
 	}
 }
 
@@ -790,4 +775,65 @@ func equalPoints(a, b []orb.Point) bool {
 		}
 	}
 	return true
+}
+
+func TestZoneScanIsCached(t *testing.T) {
+	var mu sync.Mutex
+	sampleCalls, marginCalls, fetchCalls := 0, 0, 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req := capturePost(t, r)
+		mu.Lock()
+		switch {
+		case strings.Contains(req.data, "is_in("):
+			sampleCalls++
+		case strings.Contains(req.data, "out ids"):
+			marginCalls++
+		case strings.Contains(req.data, "rel(id:"):
+			fetchCalls++
+		}
+		mu.Unlock()
+
+		switch {
+		case strings.Contains(req.data, "is_in("):
+			writeOverpass(t, w, testTimestamp, zoneIDElement(901))
+		case strings.Contains(req.data, "out ids"):
+			writeOverpass(t, w, testTimestamp)
+		default:
+			writeOverpass(t, w, testTimestamp,
+				relationElement(901,
+					`{"type":"boundary","boundary":"administrative","admin_level":"4","name":"Region"}`,
+					memberElement("way", 601, "outer")),
+				squareWay(601, 1, 1, 1),
+			)
+		}
+	}))
+	defer srv.Close()
+
+	repo := newTestRepository(t, srv.URL, func(c *Config) {
+		c.ZoneSampleGrid = 1
+		c.ZoneMarginDegrees = -1
+	})
+
+	first, err := collectZones(t, repo)
+	if err != nil {
+		t.Fatalf("first IterZones: %v", err)
+	}
+	second, err := collectZones(t, repo)
+	if err != nil {
+		t.Fatalf("second IterZones: %v", err)
+	}
+	if got, want := zoneIDs(second), zoneIDs(first); !equalZoneIDs(got, want) {
+		t.Errorf("second scan ids = %v, want the first scan ids %v", got, want)
+	}
+	if len(first) != 1 {
+		t.Fatalf("got %d zones, want 1", len(first))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sampleCalls != 1 || marginCalls != 1 || fetchCalls != 1 {
+		t.Errorf("got %d sample, %d margin and %d fetch requests, want one each",
+			sampleCalls, marginCalls, fetchCalls)
+	}
 }

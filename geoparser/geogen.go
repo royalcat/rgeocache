@@ -44,8 +44,8 @@ type GeoGen struct {
 	// differently; the first relation in input order wins.
 	localizationConflicts int
 
-	// regions and countries are appended by the way/relation collector, in
-	// input order, and read after it has finished.
+	// regions and countries are appended by fillRelCache from the zone stream,
+	// in relation id order, and read by buildZones before the writer runs.
 	regions   []geomodel.Zone
 	countries []geomodel.Zone
 

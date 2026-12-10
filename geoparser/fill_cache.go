@@ -22,31 +22,33 @@ func (f *GeoGen) sequencerWindow() int {
 	return max(256, 64*f.config.Threads)
 }
 
+// fillRelCache loads the name translations and then the zones before the parse
+// pass runs. The translations must be complete first: the zone output localizes
+// names through the cache.
 func (f *GeoGen) fillRelCache(parse *progress.Stage) error {
 	counts := f.repo.Counts()
 	stage := parse.Counter("relations cache", counts.ZoneRelations+counts.TranslationRelations, progress.Count)
 	defer stage.Done()
 
-	seq := newSequencer(f.sequencerWindow(), f.applyRelCache)
-	workers := pool.New().WithMaxGoroutines(f.config.Threads)
-
 	for rel, err := range f.repo.IterRelations() {
 		if err != nil {
-			workers.Wait()
 			return err
 		}
-		// Only zones and translations feed the border trees and the
-		// localization cache; the relation pass handles the rest.
-		if !rel.Kinds.Has(osmrepo.RelationZone) && !rel.Kinds.Has(osmrepo.RelationTranslation) {
+		if rel.Object == nil || !rel.Kinds.Has(osmrepo.RelationTranslation) {
 			continue
 		}
 		stage.Add(1)
-		seq.submit(workers, func() relCacheResult {
-			return f.cacheRel(rel.Object, rel.Kinds)
-		})
+		f.applyLocalization(rel.Object.Tags)
 	}
 
-	workers.Wait()
+	for zone, err := range f.repo.IterZones() {
+		if err != nil {
+			return err
+		}
+		stage.Add(1)
+		f.cacheZone(zone)
+	}
+
 	if f.localizationConflicts > 0 {
 		f.log.Warn("Conflicting name localizations, kept the first in relation order",
 			"conflicts", f.localizationConflicts)
@@ -175,11 +177,11 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem, parse *prog
 			f.parsedRelationsDupes.Add(1)
 			continue
 		}
-		// Translation-only relations are consumed by fillRelCache; the
-		// generator has no other use for them.
+		// Zones and translations are consumed by fillRelCache; the relation
+		// pass only produces points for areas and buildings. Area wins over
+		// building in parseRelation.
 		if !rel.Kinds.Has(osmrepo.RelationArea) &&
-			!rel.Kinds.Has(osmrepo.RelationBuilding) &&
-			!rel.Kinds.Has(osmrepo.RelationZone) {
+			!rel.Kinds.Has(osmrepo.RelationBuilding) {
 			continue
 		}
 		relSeq.submit(workers, func() []parseItem { return f.parseRelation(rel) })
