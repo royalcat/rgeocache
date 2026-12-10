@@ -175,12 +175,10 @@ func TestClassifyRelation(t *testing.T) {
 		{
 			name: "associated street translation",
 			tags: tags("type", "associatedStreet"),
-			want: RelationKinds(RelationTranslation),
 		},
 		{
 			name: "route translation",
 			tags: tags("type", "route"),
-			want: RelationKinds(RelationTranslation),
 		},
 		{
 			name: "old type=building route is dead",
@@ -204,15 +202,71 @@ func TestClassifyRelation(t *testing.T) {
 }
 
 func TestRelationKindsHas(t *testing.T) {
-	kinds := RelationKinds(RelationZone) | RelationKinds(RelationTranslation)
-	if !kinds.Has(RelationZone) || !kinds.Has(RelationTranslation) {
+	kinds := RelationKinds(RelationZone) | RelationKinds(RelationArea)
+	if !kinds.Has(RelationZone) || !kinds.Has(RelationArea) {
 		t.Errorf("%b does not have its own kinds", kinds)
 	}
-	if kinds.Has(RelationArea) || kinds.Has(RelationBuilding) {
+	if kinds.Has(RelationBuilding) {
 		t.Errorf("%b unexpectedly has an unset kind", kinds)
 	}
 	if RelationKinds(0).Has(RelationZone) {
 		t.Error("zero kinds have a kind set")
+	}
+}
+
+func TestLocalizedPair(t *testing.T) {
+	cases := []struct {
+		name   string
+		tags   osm.Tags
+		locale string
+		want   NameTranslation
+		ok     bool
+	}{
+		{
+			name:   "present",
+			tags:   tags("name", "Moscow", "name:ru", "Москва", "name:en", "Moscow"),
+			locale: "ru",
+			want:   NameTranslation{Official: "Moscow", Localized: "Москва"},
+			ok:     true,
+		},
+		{
+			name:   "missing locale",
+			tags:   tags("name", "Moscow", "name:ru", "Москва"),
+			locale: "be",
+		},
+		{
+			name:   "missing official name",
+			tags:   tags("name:ru", "Москва"),
+			locale: "ru",
+		},
+		{
+			name:   "missing localized name",
+			tags:   tags("name", "Moscow"),
+			locale: "ru",
+		},
+		{
+			name:   "same value",
+			tags:   tags("name", "Moscow", "name:en", "Moscow"),
+			locale: "en",
+		},
+		{
+			name:   "empty locale",
+			tags:   tags("name", "Moscow", "name:ru", "Москва"),
+			locale: "",
+		},
+		{
+			name:   "empty tags",
+			tags:   nil,
+			locale: "ru",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := LocalizedPair(tc.tags, tc.locale)
+			if got != tc.want || ok != tc.ok {
+				t.Errorf("LocalizedPair = %+v, %v; want %+v, %v", got, ok, tc.want, tc.ok)
+			}
+		})
 	}
 }
 

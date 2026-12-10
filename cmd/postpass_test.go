@@ -84,6 +84,19 @@ func TestSelectSource(t *testing.T) {
 		if len(plan.Inputs) != 2 || plan.Inputs[0] != "a.osm.pbf" {
 			t.Fatalf("inputs = %v", plan.Inputs)
 		}
+		if plan.Locale != "" {
+			t.Fatalf("locale = %q, want empty", plan.Locale)
+		}
+	})
+
+	t.Run("pbf inputs with locale", func(t *testing.T) {
+		plan, err := selectSource(sourceOptions{Inputs: []string{"a.osm.pbf"}, Locale: "ru"})
+		if err != nil {
+			t.Fatalf("selectSource: %v", err)
+		}
+		if plan.Locale != "ru" {
+			t.Fatalf("locale = %q, want ru", plan.Locale)
+		}
 	})
 
 	t.Run("postpass", func(t *testing.T) {

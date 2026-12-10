@@ -109,7 +109,8 @@ func (r *Repository) zoneGeometrySQL(last int64) string {
 // planet_osm_rels has no spatial column, so this query cannot use the bbox and
 // scans the middle table in id order. Pagination bounds the memory and answer
 // size of one request, not the scan: the server still walks the table up to
-// the last matching id. The stream is only issued when Config.Locale is set.
+// the last matching id. IterTranslations only issues it when Config.Locale is
+// set.
 func (r *Repository) relationLocalizationSQL(last int64) string {
 	return "SELECT id, tags\n" +
 		"FROM planet_osm_rels\n" +
@@ -132,8 +133,8 @@ func (r *Repository) resetRelationPolygons() {
 
 // RelationPolygon implements osmrepo.Repository. It returns the geometry
 // stored for a relation by IterRelations, so the generator does not have to
-// assemble the polygon from member ways. Localization relations and unknown
-// ids report osmrepo.ErrNotFound.
+// assemble the polygon from member ways. Translation relations and unknown ids
+// report osmrepo.ErrNotFound.
 func (r *Repository) RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, error) {
 	if rel == nil {
 		return nil, osmrepo.ErrNotFound
@@ -147,20 +148,17 @@ func (r *Repository) RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, error
 	return poly, nil
 }
 
-// IterRelations yields the classified building, area and translation relations,
-// ordered by relation id. Two keyset-paginated id-ordered streams are merged:
-// geometry relations from postpass_polygon and, when Config.Locale is set,
-// name-translation relations from planet_osm_rels. An id present in both is
-// yielded once, from the geometry stream. Zones have their own stream in
-// IterZones and are not returned here unless the same relation also classifies
-// as a building or an area.
+// IterRelations yields the classified geometry relations, ordered by relation
+// id. The stream is keyset-paginated by id over postpass_polygon. Zones have
+// their own stream in IterZones and are not returned here unless the same
+// relation also classifies as a building or an area.
 //
-// The geometry of every geometry relation is recorded before the relation is
-// yielded, so RelationPolygon can serve the workers that consume it. The map is
-// reset when IterRelations is called; it is deliberately not cleared when the
-// iterator ends, because workers may still resolve relations after the last
-// yield. The generator calls IterRelations twice, but waits for its workers
-// before the second call, so the reset cannot race with them.
+// The geometry of every relation is recorded before the relation is yielded, so
+// RelationPolygon can serve the workers that consume it. The map is reset when
+// IterRelations is called; it is deliberately not cleared when the iterator
+// ends, because workers may still resolve relations after the last yield. The
+// generator calls IterRelations twice, but waits for its workers before the
+// second call, so the reset cannot race with them.
 //
 // A single relation with malformed tags or unusable geometry is logged and
 // skipped, matching the generator's per-object error handling. HTTP errors and
@@ -170,7 +168,7 @@ func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
 	r.resetRelationPolygons()
 
 	return func(yield func(osmrepo.Relation, error) bool) {
-		for rel, err := range r.iterMergedRelations() {
+		for rel, err := range r.iterRelationGeometries(context.Background()) {
 			if err != nil {
 				yield(osmrepo.Relation{}, err)
 				return
@@ -183,6 +181,59 @@ func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
 				continue
 			}
 			if !yield(osmrepo.Relation{Object: rel, Kinds: kinds}, nil) {
+				return
+			}
+		}
+	}
+}
+
+// IterTranslations yields the name translations carried by associatedStreet
+// and route relations, ordered by relation id. An empty locale yields an empty
+// stream without issuing a query.
+//
+// planet_osm_rels has no spatial column, so this is a global keyset-paginated
+// scan of the middle table in id order. A row with malformed tags is logged and
+// skipped, and a row whose name and name:<locale> are equal yields nothing;
+// every row id still advances the keyset so pagination cannot loop. HTTP errors
+// and rows that cannot be decoded at all end the iteration and are yielded as
+// the second value.
+func (r *Repository) IterTranslations() iter.Seq2[osmrepo.NameTranslation, error] {
+	return func(yield func(osmrepo.NameTranslation, error) bool) {
+		if r.locale == "" {
+			return
+		}
+
+		var last int64
+		for {
+			rows, err := r.query(context.Background(), r.relationLocalizationSQL(last))
+			if err != nil {
+				yield(osmrepo.NameTranslation{}, err)
+				return
+			}
+			if len(rows) == 0 {
+				return
+			}
+
+			for _, raw := range rows {
+				translation, id, ok, err := r.decodeTranslationRow(raw)
+				if err != nil {
+					yield(osmrepo.NameTranslation{}, err)
+					return
+				}
+				if id <= last {
+					yield(osmrepo.NameTranslation{}, fmt.Errorf("postpass: translation ids did not advance: got %d after %d", id, last))
+					return
+				}
+				last = id
+				if !ok {
+					continue
+				}
+				if !yield(translation, nil) {
+					return
+				}
+			}
+
+			if len(rows) < r.pageSize {
 				return
 			}
 		}
@@ -234,79 +285,6 @@ func (r *Repository) IterZones() iter.Seq2[osmrepo.Zone, error] {
 	}
 }
 
-// iterMergedRelations yields the decodable geometry and localization relations
-// in id order.
-func (r *Repository) iterMergedRelations() iter.Seq2[*osm.Relation, error] {
-	return func(yield func(*osm.Relation, error) bool) {
-		ctx := context.Background()
-		geoNext, geoStop := iter.Pull2(r.iterRelationGeometries(ctx))
-		defer geoStop()
-
-		// The localization stream is only needed when a locale is configured.
-		var (
-			locNext func() (*osm.Relation, error, bool)
-			locStop func()
-		)
-		if r.locale != "" {
-			locNext, locStop = iter.Pull2(r.iterRelationLocalizations(ctx))
-			defer locStop()
-		}
-
-		geoRel, geoOK, geoErr := pullRelation(geoNext)
-		var (
-			locRel *osm.Relation
-			locOK  bool
-			locErr error
-		)
-		if locNext != nil && geoErr == nil {
-			locRel, locOK, locErr = pullRelation(locNext)
-		}
-
-		for {
-			if geoErr != nil {
-				yield(nil, geoErr)
-				return
-			}
-			if locErr != nil {
-				yield(nil, locErr)
-				return
-			}
-
-			switch {
-			case geoOK && (!locOK || geoRel.ID < locRel.ID):
-				if !yield(geoRel, nil) {
-					return
-				}
-				geoRel, geoOK, geoErr = pullRelation(geoNext)
-			case locOK && (!geoOK || locRel.ID < geoRel.ID):
-				if !yield(locRel, nil) {
-					return
-				}
-				locRel, locOK, locErr = pullRelation(locNext)
-			case geoOK && locOK:
-				// The same relation in both streams: the geometry variant is
-				// the useful one, so yield it once and advance both.
-				if !yield(geoRel, nil) {
-					return
-				}
-				geoRel, geoOK, geoErr = pullRelation(geoNext)
-				locRel, locOK, locErr = pullRelation(locNext)
-			default:
-				return
-			}
-		}
-	}
-}
-
-// pullRelation advances one relation stream; ok is false when it is over.
-func pullRelation(next func() (*osm.Relation, error, bool)) (*osm.Relation, bool, error) {
-	rel, err, ok := next()
-	if !ok {
-		return nil, false, nil
-	}
-	return rel, true, err
-}
-
 // iterRelationGeometries yields the decodable geometry relations in id order.
 // A row with malformed tags or unusable geometry is logged and skipped; every
 // row id still advances the keyset so pagination cannot loop.
@@ -350,50 +328,8 @@ func (r *Repository) iterRelationGeometries(ctx context.Context) iter.Seq2[*osm.
 	}
 }
 
-// iterRelationLocalizations yields the decodable name-translation relations in
-// id order. Its rows carry no geometry; malformed tags are logged and skipped.
-func (r *Repository) iterRelationLocalizations(ctx context.Context) iter.Seq2[*osm.Relation, error] {
-	return func(yield func(*osm.Relation, error) bool) {
-		var last int64
-
-		for {
-			rows, err := r.query(ctx, r.relationLocalizationSQL(last))
-			if err != nil {
-				yield(nil, err)
-				return
-			}
-			if len(rows) == 0 {
-				return
-			}
-
-			for _, raw := range rows {
-				rel, id, err := r.decodeRelationLocalization(raw)
-				if err != nil {
-					yield(nil, err)
-					return
-				}
-				if id <= last {
-					yield(nil, fmt.Errorf("postpass: relation ids did not advance: got %d after %d", id, last))
-					return
-				}
-				last = id
-				if rel == nil {
-					continue
-				}
-				if !yield(rel, nil) {
-					return
-				}
-			}
-
-			if len(rows) < r.pageSize {
-				return
-			}
-		}
-	}
-}
-
 // relationRow is one row of the relation queries, with options[geojson]=false.
-// Geom is absent from the localization rows and may be null or empty on a
+// Geom is absent from the translation rows and may be null or empty on a
 // geometry row.
 type relationRow struct {
 	ID   int64           `json:"id"`
@@ -496,25 +432,24 @@ func restoreRelationType(tags osm.Tags) osm.Tags {
 	return tags
 }
 
-// decodeRelationLocalization decodes one localization relation row. It carries
-// no geometry, so nothing is recorded for RelationPolygon.
-func (r *Repository) decodeRelationLocalization(raw json.RawMessage) (*osm.Relation, int64, error) {
+// decodeTranslationRow decodes one name-translation row. ok is false when the
+// row carries no usable pair (malformed tags, or name and name:<locale> equal);
+// the row's id is always returned so the caller can keep paginating. Only a row
+// that cannot be decoded at all is an error.
+func (r *Repository) decodeTranslationRow(raw json.RawMessage) (osmrepo.NameTranslation, int64, bool, error) {
 	var row relationRow
 	if err := json.Unmarshal(raw, &row); err != nil {
-		return nil, 0, fmt.Errorf("postpass: decode relation row: %w", err)
+		return osmrepo.NameTranslation{}, 0, false, fmt.Errorf("postpass: decode relation row: %w", err)
 	}
 
 	tags, err := decodeTags(row.Tags)
 	if err != nil {
 		r.logger.Warn("postpass: skipping relation with malformed tags", "id", row.ID, "error", err)
-		return nil, row.ID, nil
+		return osmrepo.NameTranslation{}, row.ID, false, nil
 	}
 
-	return &osm.Relation{
-		ID:      osm.RelationID(row.ID),
-		Tags:    tags,
-		Visible: true,
-	}, row.ID, nil
+	translation, ok := osmrepo.LocalizedPair(tags, r.locale)
+	return translation, row.ID, ok, nil
 }
 
 // decodeRelationPolygon decodes a base64 WKB relation geometry into the

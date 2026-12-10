@@ -281,9 +281,9 @@ func parseOneway(tags osm.Tags) uint8 {
 }
 
 // parseRelation applies the generator's relation precedence to a classified
-// relation: a fillable area wins over an addressable building. Zones and
-// translation-only relations are consumed by fillRelCache and produce no
-// points.
+// relation: a fillable area wins over an addressable building. Zones are
+// consumed by fillRelCache and produce no points here; name translations are a
+// separate stream and never reach this pass.
 //
 // The old generator also handled type=building relations with route=road and a
 // national network as road sources. That path never fired on real data (OSM

@@ -67,6 +67,18 @@ func collectRelations(t *testing.T, repo *Repository) ([]osmrepo.Relation, error
 	return relations, nil
 }
 
+func collectTranslations(t *testing.T, repo *Repository) ([]osmrepo.NameTranslation, error) {
+	t.Helper()
+	var translations []osmrepo.NameTranslation
+	for translation, err := range repo.IterTranslations() {
+		if err != nil {
+			return translations, err
+		}
+		translations = append(translations, translation)
+	}
+	return translations, nil
+}
+
 func relationIDs(relations []osmrepo.Relation) []osm.RelationID {
 	ids := make([]osm.RelationID, len(relations))
 	for i, rel := range relations {
@@ -231,47 +243,50 @@ func TestRelationTranslations(t *testing.T) {
 
 		if strings.Contains(req.data, "out tags") {
 			writeOverpass(t, w, testTimestamp,
+				// Out of id order on purpose: the stream is sorted by relation
+				// id, not by response order.
+				relationElement(701,
+					`{"type":"route","route":"bus","name":"Route 1","name:ru":"Маршрут 1"}`),
 				relationElement(700,
-					`{"type":"route","route":"bus","name":"Route 1","name:ru":"Маршрут 1"}`))
+					`{"type":"associatedStreet","name":"Main Street","name:ru":"Главная улица"}`),
+				// A response element of another type is ignored.
+				`{"type":"way","id":1,"tags":{}}`,
+				// A relation without a usable pair is dropped.
+				relationElement(702, `{"type":"route","name":"Same","name:ru":"Same"}`),
+			)
 			return
 		}
+		t.Errorf("unexpected query: %s", req.data)
 		writeOverpass(t, w, testTimestamp)
 	}))
 	defer srv.Close()
 
 	repo := newTestRepository(t, srv.URL, func(c *Config) { c.Locale = "ru" })
 
-	relations, err := collectRelations(t, repo)
+	translations, err := collectTranslations(t, repo)
 	if err != nil {
-		t.Fatalf("IterRelations: %v", err)
+		t.Fatalf("IterTranslations: %v", err)
 	}
-	if len(relations) != 1 {
-		t.Fatalf("got %d relations, want 1", len(relations))
+	want := []osmrepo.NameTranslation{
+		{Official: "Main Street", Localized: "Главная улица"},
+		{Official: "Route 1", Localized: "Маршрут 1"},
 	}
-	rel := relations[0]
-	if rel.Object.ID != 700 {
-		t.Errorf("relation id = %d, want 700", rel.Object.ID)
+	if len(translations) != len(want) {
+		t.Fatalf("translations = %+v, want %+v (sorted by relation id)", translations, want)
 	}
-	if !rel.Kinds.Has(osmrepo.RelationTranslation) {
-		t.Errorf("relation kinds = %v, want translation", rel.Kinds)
-	}
-	if got := rel.Object.Tags.Find("name:ru"); got != "Маршрут 1" {
-		t.Errorf("name:ru = %q, want the translation", got)
-	}
-	if _, err := repo.RelationPolygon(rel.Object); !errors.Is(err, osmrepo.ErrNotFound) {
-		t.Errorf("RelationPolygon(translation) error = %v, want ErrNotFound", err)
+	for i := range want {
+		if translations[i] != want[i] {
+			t.Errorf("translation %d = %+v, want %+v", i, translations[i], want[i])
+		}
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(requests) != 2 {
-		t.Fatalf("got %d requests, want geometry and translation queries", len(requests))
+	if len(requests) != 1 {
+		t.Fatalf("got %d requests, want only the translation query", len(requests))
 	}
-	if requests[0].data != wantRelationsQuery {
-		t.Errorf("geometry query =\n%s\nwant\n%s", requests[0].data, wantRelationsQuery)
-	}
-	if requests[1].data != wantTranslationsQuery {
-		t.Errorf("translation query =\n%s\nwant\n%s", requests[1].data, wantTranslationsQuery)
+	if requests[0].data != wantTranslationsQuery {
+		t.Errorf("translation query =\n%s\nwant\n%s", requests[0].data, wantTranslationsQuery)
 	}
 }
 
@@ -293,21 +308,18 @@ func TestRelationTranslationsSkippedWithoutLocale(t *testing.T) {
 
 	repo := newTestRepository(t, srv.URL, nil)
 
-	relations, err := collectRelations(t, repo)
+	translations, err := collectTranslations(t, repo)
 	if err != nil {
-		t.Fatalf("IterRelations: %v", err)
+		t.Fatalf("IterTranslations: %v", err)
 	}
-	if len(relations) != 0 {
-		t.Errorf("got %d relations, want none", len(relations))
+	if len(translations) != 0 {
+		t.Errorf("got %d translations, want none", len(translations))
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(requests) != 1 {
-		t.Fatalf("got %d requests, want the geometry query", len(requests))
-	}
-	if requests[0].data != wantRelationsQuery {
-		t.Errorf("query =\n%s\nwant\n%s", requests[0].data, wantRelationsQuery)
+	if len(requests) != 0 {
+		t.Fatalf("got %d requests, want none without a locale", len(requests))
 	}
 }
 
@@ -355,11 +367,25 @@ func TestRelationScanIsCached(t *testing.T) {
 	if got, want := relationIDs(second), relationIDs(first); !equalRelationIDs(got, want) {
 		t.Errorf("second scan ids = %v, want the first scan ids %v", got, want)
 	}
-	if len(first) != 2 {
-		t.Fatalf("got %d relations, want 2", len(first))
+	if len(first) != 1 {
+		t.Fatalf("got %d relations, want the geometry relation only", len(first))
 	}
 	if _, err := repo.RelationPolygon(first[0].Object); err != nil {
 		t.Errorf("RelationPolygon after the second call: %v", err)
+	}
+
+	translationsFirst, err := collectTranslations(t, repo)
+	if err != nil {
+		t.Fatalf("first IterTranslations: %v", err)
+	}
+	translationsSecond, err := collectTranslations(t, repo)
+	if err != nil {
+		t.Fatalf("second IterTranslations: %v", err)
+	}
+	if len(translationsFirst) != 1 || len(translationsSecond) != 1 ||
+		translationsFirst[0] != translationsSecond[0] {
+		t.Errorf("translation scans = %+v and %+v, want the same single pair",
+			translationsFirst, translationsSecond)
 	}
 
 	mu.Lock()
@@ -390,6 +416,9 @@ func TestRelationsQueryOptions(t *testing.T) {
 	})
 	if _, err := collectRelations(t, repo); err != nil {
 		t.Fatalf("IterRelations: %v", err)
+	}
+	if _, err := collectTranslations(t, repo); err != nil {
+		t.Fatalf("IterTranslations: %v", err)
 	}
 
 	optionsPrefix := "[out:json][timeout:90][maxsize:1048576];"
@@ -485,11 +514,19 @@ func TestRelationTimestampChangeBetweenQueries(t *testing.T) {
 	repo := newTestRepository(t, srv.URL, func(c *Config) { c.Locale = "ru" })
 
 	relations, err := collectRelations(t, repo)
+	if err != nil {
+		t.Fatalf("IterRelations: %v", err)
+	}
+	if len(relations) != 0 {
+		t.Errorf("got %d relations, want none", len(relations))
+	}
+
+	translations, err := collectTranslations(t, repo)
 	if err == nil {
 		t.Fatal("expected a timestamp change error")
 	}
-	if len(relations) != 0 {
-		t.Errorf("got %d relations, want none before the error", len(relations))
+	if len(translations) != 0 {
+		t.Errorf("got %d translations, want none before the error", len(translations))
 	}
 	if !strings.Contains(err.Error(), "timestamp changed") {
 		t.Errorf("error = %v, want a timestamp change error", err)
@@ -497,8 +534,8 @@ func TestRelationTimestampChangeBetweenQueries(t *testing.T) {
 
 	// The failed scan is cached: the second call replays the error without
 	// reissuing the queries.
-	if _, err := collectRelations(t, repo); err == nil || !strings.Contains(err.Error(), "timestamp changed") {
-		t.Errorf("second IterRelations error = %v, want the cached timestamp change error", err)
+	if _, err := collectTranslations(t, repo); err == nil || !strings.Contains(err.Error(), "timestamp changed") {
+		t.Errorf("second IterTranslations error = %v, want the cached timestamp change error", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()

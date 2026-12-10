@@ -38,6 +38,108 @@ func (d *countDB) CountWays() int64      { return d.ways }
 func (d *countDB) CountRelations() int64 { return d.relations }
 func (d *countDB) Close() error          { return nil }
 
+// relationDB is a countDB that serves a fixed relation list.
+type relationDB struct {
+	countDB
+	relations []*osm.Relation
+	iterCalls int
+}
+
+func (d *relationDB) IterRelations() iter.Seq2[*osm.Relation, error] {
+	return func(yield func(*osm.Relation, error) bool) {
+		d.iterCalls++
+		for _, rel := range d.relations {
+			if !yield(rel, nil) {
+				return
+			}
+		}
+	}
+}
+
+func relation(id osm.RelationID, kv ...string) *osm.Relation {
+	tags := make(osm.Tags, 0, len(kv)/2)
+	for i := 0; i < len(kv); i += 2 {
+		tags = append(tags, osm.Tag{Key: kv[i], Value: kv[i+1]})
+	}
+	return &osm.Relation{ID: id, Tags: tags}
+}
+
+func TestIterTranslations(t *testing.T) {
+	db := &relationDB{relations: []*osm.Relation{
+		relation(1, "type", "associatedStreet", "name", "Main Street", "name:ru", "Главная улица"),
+		relation(2, "type", "multipolygon", "landuse", "quarry", "name", "Quarry", "name:ru", "Карьер"),
+		relation(3, "type", "route", "name", "Route 1", "name:ru", "Маршрут 1"),
+		relation(4, "type", "associatedStreet", "name", "No Translation"),
+		relation(5, "type", "route", "name", "Same", "name:ru", "Same"),
+	}}
+
+	repo := New(db, WithLocale("ru"))
+	var got []osmrepo.NameTranslation
+	for translation, err := range repo.IterTranslations() {
+		if err != nil {
+			t.Fatalf("IterTranslations: %v", err)
+		}
+		got = append(got, translation)
+	}
+
+	want := []osmrepo.NameTranslation{
+		{Official: "Main Street", Localized: "Главная улица"},
+		{Official: "Route 1", Localized: "Маршрут 1"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("translations = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("translation %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestIterTranslationsWithoutLocale(t *testing.T) {
+	db := &relationDB{relations: []*osm.Relation{
+		relation(1, "type", "associatedStreet", "name", "Main Street", "name:ru", "Главная улица"),
+	}}
+	repo := New(db)
+
+	count := 0
+	for _, err := range repo.IterTranslations() {
+		if err != nil {
+			t.Fatalf("IterTranslations: %v", err)
+		}
+		count++
+	}
+	if count != 0 {
+		t.Errorf("got %d translations with an empty locale, want none", count)
+	}
+	if db.iterCalls != 0 {
+		t.Errorf("database scan ran %d times with an empty locale, want 0", db.iterCalls)
+	}
+}
+
+func TestIterRelationsSkipsTranslations(t *testing.T) {
+	db := &relationDB{relations: []*osm.Relation{
+		relation(1, "type", "associatedStreet", "name", "Main Street", "name:ru", "Главная улица"),
+		relation(2, "type", "route", "name", "Route 1", "name:ru", "Маршрут 1"),
+		relation(3, "type", "multipolygon", "landuse", "quarry", "name", "Quarry"),
+	}}
+	repo := New(db, WithLocale("ru"))
+
+	var ids []osm.RelationID
+	for rel, err := range repo.IterRelations() {
+		if err != nil {
+			t.Fatalf("IterRelations: %v", err)
+		}
+		if rel.Kinds == 0 {
+			t.Errorf("relation %d has no kinds", rel.Object.ID)
+		}
+		ids = append(ids, rel.Object.ID)
+	}
+	if len(ids) != 1 || ids[0] != 3 {
+		t.Fatalf("relation ids = %v, want only the geometry relation 3", ids)
+	}
+}
+
 func TestPlanTilesReturnsWorldTile(t *testing.T) {
 	repo := New(&countDB{nodes: 5, ways: 6, relations: 7})
 

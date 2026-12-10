@@ -29,6 +29,10 @@ func (emptySource) IterZones() iter.Seq2[osmrepo.Zone, error] {
 	return func(yield func(osmrepo.Zone, error) bool) {}
 }
 
+func (emptySource) IterTranslations() iter.Seq2[osmrepo.NameTranslation, error] {
+	return func(yield func(osmrepo.NameTranslation, error) bool) {}
+}
+
 func (emptySource) RelationPolygon(*osm.Relation) (orb.MultiPolygon, error) {
 	return nil, osmrepo.ErrNotFound
 }

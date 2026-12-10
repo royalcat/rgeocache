@@ -106,7 +106,7 @@ func openSourceRepository(plan sourcePlan, cmd *cli.Command, tracker *progress.T
 	}
 
 	inputs := plan.Inputs
-	log.Info("Input maps", "maps", inputs)
+	log.Info("Input maps", "maps", inputs, "locale", plan.Locale)
 
 	openStage := tracker.Counter("open OSM data", 0, progress.Bytes)
 	inputsReaders := make([]io.ReaderAt, 0, len(inputs))
@@ -139,7 +139,7 @@ func openSourceRepository(plan sourcePlan, cmd *cli.Command, tracker *progress.T
 	}
 	openStage.Done()
 
-	return &mappedRepository{Repository: pbf.New(osmdb), files: files}, nil
+	return &mappedRepository{Repository: pbf.New(osmdb, pbf.WithLocale(plan.Locale)), files: files}, nil
 }
 
 // mappedRepository closes the mmap files behind a PBF repository.

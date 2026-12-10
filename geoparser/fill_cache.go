@@ -24,21 +24,19 @@ func (f *GeoGen) sequencerWindow() int {
 
 // fillRelCache loads the name translations and then the zones before the parse
 // pass runs. The translations must be complete first: the zone output localizes
-// names through the cache.
+// names through the cache. Translation relations win over zone tags for the
+// same official name, as they did when both came from the relation pass.
 func (f *GeoGen) fillRelCache(parse *progress.Stage) error {
 	counts := f.repo.Counts()
 	stage := parse.Counter("relations cache", counts.ZoneRelations+counts.TranslationRelations, progress.Count)
 	defer stage.Done()
 
-	for rel, err := range f.repo.IterRelations() {
+	for translation, err := range f.repo.IterTranslations() {
 		if err != nil {
 			return err
 		}
-		if rel.Object == nil || !rel.Kinds.Has(osmrepo.RelationTranslation) {
-			continue
-		}
 		stage.Add(1)
-		f.applyLocalization(rel.Object.Tags)
+		f.applyTranslation(translation)
 	}
 
 	for zone, err := range f.repo.IterZones() {
@@ -177,9 +175,10 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem, parse *prog
 			f.parsedRelationsDupes.Add(1)
 			continue
 		}
-		// Zones and translations are consumed by fillRelCache; the relation
-		// pass only produces points for areas and buildings. Area wins over
-		// building in parseRelation.
+		// Zones are consumed by fillRelCache; the relation pass only produces
+		// points for areas and buildings. Name translations are a separate
+		// stream and never reach this pass. Area wins over building in
+		// parseRelation.
 		if !rel.Kinds.Has(osmrepo.RelationArea) &&
 			!rel.Kinds.Has(osmrepo.RelationBuilding) {
 			continue
@@ -208,11 +207,13 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem, parse *prog
 	return nil
 }
 
-// relationCount is the total number of classified relations a repository may
-// yield; a relation with several kinds is counted once per kind, so this is an
-// overestimate used for progress output.
+// relationCount is the total number of classified geometry relations a
+// repository may yield to the parse pass; a relation with several kinds is
+// counted once per kind, so this is an overestimate used for progress output.
+// Translation relations are absent from IterRelations and are counted by the
+// fill-cache stage instead.
 func relationCount(counts osmrepo.Counts) int64 {
-	return counts.ZoneRelations + counts.BuildingRelations + counts.AreaRelations + counts.TranslationRelations
+	return counts.ZoneRelations + counts.BuildingRelations + counts.AreaRelations
 }
 
 // mergeNodeWayStreams reads address nodes and ways concurrently and yields

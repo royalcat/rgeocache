@@ -53,15 +53,17 @@ type sourceOptions struct {
 	OverpassZoneMargin     float64
 
 	// Locale is the generator's preferred localization with "official"
-	// already mapped to the empty string. It is the Postpass and Overpass
+	// already mapped to the empty string. It is the PBF, Postpass and Overpass
 	// locale too.
 	Locale string
 }
 
 // sourcePlan is the validated choice of OSM input for generate. Exactly one of
-// Inputs, Postpass and Overpass is selected.
+// Inputs, Postpass and Overpass is selected. Locale is the mapped generator
+// localization and applies to every source.
 type sourcePlan struct {
 	Inputs   []string
+	Locale   string
 	Postpass *postpass.Config
 	Overpass *overpass.Config
 }
@@ -113,7 +115,7 @@ func selectSource(opt sourceOptions) (sourcePlan, error) {
 			ZoneSampleGrid:    opt.OverpassZoneSampleGrid,
 			ZoneMarginDegrees: opt.OverpassZoneMargin,
 			Locale:            opt.Locale,
-		}}, nil
+		}, Locale: opt.Locale}, nil
 	}
 
 	if !opt.PostpassBBoxSet {
@@ -122,7 +124,7 @@ func selectSource(opt sourceOptions) (sourcePlan, error) {
 				"either --input, --postpass-bbox or --overpass-bbox must be set",
 			)
 		}
-		return sourcePlan{Inputs: opt.Inputs}, nil
+		return sourcePlan{Inputs: opt.Inputs, Locale: opt.Locale}, nil
 	}
 
 	if len(opt.Inputs) > 0 {
@@ -141,7 +143,7 @@ func selectSource(opt sourceOptions) (sourcePlan, error) {
 		Timeout:    opt.PostpassTimeout,
 		MaxRetries: opt.PostpassMaxRetries,
 		Locale:     opt.Locale,
-	}}, nil
+	}, Locale: opt.Locale}, nil
 }
 
 // parseBBox parses a "minLon,minLat,maxLon,maxLat" flag value into a bound.

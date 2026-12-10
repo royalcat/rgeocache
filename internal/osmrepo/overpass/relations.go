@@ -21,15 +21,15 @@ import (
 var localePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // IterRelations implements osmrepo.Repository. It yields the classified
-// building and area relations the generator consumes and, when Config.Locale
-// is set, the name-translation relations, ascending by relation id and at most
-// once per id. Zones have their own stream in IterZones and are not returned
-// here unless the same relation also classifies as a building or an area.
+// building and area relations the generator consumes, ascending by relation id
+// and at most once per id. Zones have their own stream in IterZones and are not
+// returned here unless the same relation also classifies as a building or an
+// area; name translations have their own stream in IterTranslations.
 //
-// The geometry of every geometry relation is recorded before the relation is
-// yielded, so RelationPolygon can serve the workers that consume it. A single
-// relation whose member ways are missing or whose rings do not close is logged
-// and skipped, matching the generator's per-object error handling. HTTP,
+// The geometry of every relation is recorded before the relation is yielded, so
+// RelationPolygon can serve the workers that consume it. A single relation
+// whose member ways are missing or whose rings do not close is logged and
+// skipped, matching the generator's per-object error handling. HTTP,
 // response-level and timestamp errors end the iteration and are yielded as the
 // second value.
 func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
@@ -41,6 +41,27 @@ func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
 		}
 		for _, rel := range relations {
 			if !yield(rel, nil) {
+				return
+			}
+		}
+	}
+}
+
+// IterTranslations implements osmrepo.Repository. It yields the name
+// translations carried by associatedStreet and route relations, ascending by
+// relation id. An empty Config.Locale yields an empty stream without issuing
+// the global translation query. The scan is cached and replayed like the
+// relation scan. HTTP, response-level and timestamp errors end the iteration
+// and are yielded as the second value.
+func (r *Repository) IterTranslations() iter.Seq2[osmrepo.NameTranslation, error] {
+	return func(yield func(osmrepo.NameTranslation, error) bool) {
+		translations, err := r.translationScan()
+		if err != nil {
+			yield(osmrepo.NameTranslation{}, err)
+			return
+		}
+		for _, translation := range translations {
+			if !yield(translation, nil) {
 				return
 			}
 		}
@@ -130,18 +151,19 @@ func (r *Repository) relationScan() ([]osmrepo.Relation, error) {
 	return r.relList, r.relErr
 }
 
-// loadRelations reads the geometry and translation relations and merges them
-// into one id-ordered slice. Zones are scanned separately by loadZones.
+// translationScan runs the global translation query once and replays its
+// result. A failed scan is cached and replayed too.
+func (r *Repository) translationScan() ([]osmrepo.NameTranslation, error) {
+	r.transOnce.Do(func() {
+		r.transList, r.transErr = r.loadTranslations(context.Background())
+	})
+	return r.transList, r.transErr
+}
+
+// loadRelations reads the geometry relations. Zones are scanned separately by
+// loadZones and translations by loadTranslations.
 func (r *Repository) loadRelations(ctx context.Context) ([]osmrepo.Relation, error) {
-	geometry, err := r.loadGeometryRelations(ctx)
-	if err != nil {
-		return nil, err
-	}
-	translations, err := r.loadTranslationRelations(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return mergeRelations(geometry, translations), nil
+	return r.loadGeometryRelations(ctx)
 }
 
 // loadGeometryRelations reads the geometry relations and assembles and records
@@ -323,10 +345,12 @@ func isUnsupportedAreaSelect(err error) bool {
 	return false
 }
 
-// loadTranslationRelations reads the name-translation relations. It is a no-op
-// when Config.Locale is empty, so an unconfigured repository never issues the
-// global translation query.
-func (r *Repository) loadTranslationRelations(ctx context.Context) ([]osmrepo.Relation, error) {
+// loadTranslations reads the name translations carried by associatedStreet
+// and route relations. It is a no-op when Config.Locale is empty, so an
+// unconfigured repository never issues the global translation query. The
+// result is sorted by relation id, so the stream does not depend on the
+// endpoint's response order.
+func (r *Repository) loadTranslations(ctx context.Context) ([]osmrepo.NameTranslation, error) {
 	if r.locale == "" {
 		return nil, nil
 	}
@@ -336,7 +360,11 @@ func (r *Repository) loadTranslationRelations(ctx context.Context) ([]osmrepo.Re
 		return nil, err
 	}
 
-	relations := make([]osmrepo.Relation, 0, len(elements))
+	type keyedTranslation struct {
+		id          osm.RelationID
+		translation osmrepo.NameTranslation
+	}
+	found := make([]keyedTranslation, 0, len(elements))
 	for i, raw := range elements {
 		el, err := decodeElement(raw)
 		if err != nil {
@@ -346,13 +374,24 @@ func (r *Repository) loadTranslationRelations(ctx context.Context) ([]osmrepo.Re
 			continue
 		}
 		rel := decodeRelationElement(el)
-		kinds := osmrepo.ClassifyRelation(rel.Tags)
-		if !kinds.Has(osmrepo.RelationTranslation) {
+		switch rel.Tags.Find("type") {
+		case "associatedStreet", "route":
+		default:
 			continue
 		}
-		relations = append(relations, osmrepo.Relation{Object: rel, Kinds: kinds})
+		translation, ok := osmrepo.LocalizedPair(rel.Tags, r.locale)
+		if !ok {
+			continue
+		}
+		found = append(found, keyedTranslation{id: rel.ID, translation: translation})
 	}
-	return relations, nil
+	sort.Slice(found, func(i, j int) bool { return found[i].id < found[j].id })
+
+	translations := make([]osmrepo.NameTranslation, len(found))
+	for i, entry := range found {
+		translations[i] = entry.translation
+	}
+	return translations, nil
 }
 
 // decodeRelationResponse splits one relation query response into the member
@@ -503,34 +542,6 @@ func decodeMembers(members []elementMember) osm.Members {
 		return nil
 	}
 	return out
-}
-
-// mergeRelations merges the geometry and translation streams by id, ascending.
-// A relation present in both is yielded once: the geometry object is kept and
-// the kinds are OR-ed, so every role the two representations report survives.
-func mergeRelations(geometry, translations []osmrepo.Relation) []osmrepo.Relation {
-	sort.Slice(geometry, func(i, j int) bool { return geometry[i].Object.ID < geometry[j].Object.ID })
-	sort.Slice(translations, func(i, j int) bool { return translations[i].Object.ID < translations[j].Object.ID })
-
-	merged := make([]osmrepo.Relation, 0, len(geometry)+len(translations))
-	i, j := 0, 0
-	for i < len(geometry) || j < len(translations) {
-		switch {
-		case j >= len(translations) || (i < len(geometry) && geometry[i].Object.ID < translations[j].Object.ID):
-			merged = append(merged, geometry[i])
-			i++
-		case i >= len(geometry) || translations[j].Object.ID < geometry[i].Object.ID:
-			merged = append(merged, translations[j])
-			j++
-		default:
-			rel := geometry[i]
-			rel.Kinds |= translations[j].Kinds
-			merged = append(merged, rel)
-			i++
-			j++
-		}
-	}
-	return merged
 }
 
 // hasPolygonRing reports whether mp has at least one non-empty ring.

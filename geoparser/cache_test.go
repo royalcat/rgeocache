@@ -12,14 +12,14 @@ import (
 // zoneTestSource is a repository with only translations and zones.
 type zoneTestSource struct {
 	emptySource
-	relations []osmrepo.Relation
-	zones     []osmrepo.Zone
+	translations []osmrepo.NameTranslation
+	zones        []osmrepo.Zone
 }
 
-func (s zoneTestSource) IterRelations() iter.Seq2[osmrepo.Relation, error] {
-	return func(yield func(osmrepo.Relation, error) bool) {
-		for _, rel := range s.relations {
-			if !yield(rel, nil) {
+func (s zoneTestSource) IterTranslations() iter.Seq2[osmrepo.NameTranslation, error] {
+	return func(yield func(osmrepo.NameTranslation, error) bool) {
+		for _, translation := range s.translations {
+			if !yield(translation, nil) {
 				return
 			}
 		}
@@ -39,7 +39,7 @@ func (s zoneTestSource) IterZones() iter.Seq2[osmrepo.Zone, error] {
 func (s zoneTestSource) Counts() osmrepo.Counts {
 	return osmrepo.Counts{
 		ZoneRelations:        int64(len(s.zones)),
-		TranslationRelations: int64(len(s.relations)),
+		TranslationRelations: int64(len(s.translations)),
 	}
 }
 
@@ -62,17 +62,9 @@ func TestFillRelCacheZones(t *testing.T) {
 	}}}
 
 	source := zoneTestSource{
-		relations: []osmrepo.Relation{
-			{Object: &osm.Relation{ID: 1, Tags: osm.Tags{
-				{Key: "type", Value: "route"},
-				{Key: "name", Value: "Region Two"},
-				{Key: "name:ru", Value: "Первый"},
-			}}, Kinds: osmrepo.RelationKinds(osmrepo.RelationTranslation)},
-			{Object: &osm.Relation{ID: 2, Tags: osm.Tags{
-				{Key: "type", Value: "route"},
-				{Key: "name", Value: "Region Two"},
-				{Key: "name:ru", Value: "Второй"},
-			}}, Kinds: osmrepo.RelationKinds(osmrepo.RelationTranslation)},
+		translations: []osmrepo.NameTranslation{
+			{Official: "Region Two", Localized: "Первый"},
+			{Official: "Region Two", Localized: "Второй"},
 		},
 		zones: []osmrepo.Zone{
 			{

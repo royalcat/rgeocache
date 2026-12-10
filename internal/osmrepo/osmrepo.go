@@ -5,8 +5,8 @@
 // Repository is a semantic stream: every source applies the same classification
 // rules (ClassifyWay, ClassifyRelation) and yields only the objects the
 // generator consumes, tagged with their kind. This keeps the generator free of
-// source-specific filters and optional capability checks: relation geometry and
-// node coordinates are required operations.
+// source-specific filters and optional capability checks: relation geometry,
+// node coordinates and the name-translation stream are required operations.
 package osmrepo
 
 import (
@@ -28,11 +28,16 @@ type Repository interface {
 	IterAddressNodes() iter.Seq2[*osm.Node, error]
 	// IterWays yields the relevant ways, in source order.
 	IterWays() iter.Seq2[Way, error]
-	// IterRelations yields the relevant relations, in source order.
+	// IterRelations yields the relevant geometry relations, in source order.
+	// Name translations are a separate stream in IterTranslations.
 	IterRelations() iter.Seq2[Relation, error]
 	// IterZones yields the boundary and place zones the border trees and the
 	// zone output consume, in source order, with their assembled polygons.
 	IterZones() iter.Seq2[Zone, error]
+	// IterTranslations yields the name translations carried by associatedStreet
+	// and route relations, in source order. It is a required operation; a
+	// repository with no locale configured returns an empty stream.
+	IterTranslations() iter.Seq2[NameTranslation, error]
 
 	// RelationPolygon returns the geometry of a relation yielded by
 	// IterRelations. Zones carry their polygon in Zone.Polygon instead.
@@ -86,9 +91,6 @@ const (
 	// RelationArea is an industrial/quarry or protected area that is filled
 	// with sparse points.
 	RelationArea
-	// RelationTranslation carries name translations for the localization
-	// cache.
-	RelationTranslation
 )
 
 // RelationKinds is a bitset of RelationKind values.
@@ -101,6 +103,28 @@ func (k RelationKinds) Has(kind RelationKind) bool { return uint8(k)&uint8(kind)
 type Relation struct {
 	Object *osm.Relation
 	Kinds  RelationKinds
+}
+
+// NameTranslation is one official -> localized name pair.
+type NameTranslation struct {
+	Official  string
+	Localized string
+}
+
+// LocalizedPair returns the name translation carried by tags for locale. The
+// official name is the name tag, the localized one is name:<locale>; both must
+// be present and different. An empty locale, or a missing or identical pair,
+// reports false.
+func LocalizedPair(tags osm.Tags, locale string) (NameTranslation, bool) {
+	if locale == "" {
+		return NameTranslation{}, false
+	}
+	official := tags.Find("name")
+	localized := tags.Find("name:" + locale)
+	if official == "" || localized == "" || official == localized {
+		return NameTranslation{}, false
+	}
+	return NameTranslation{Official: official, Localized: localized}, true
 }
 
 // ZoneKind is the role a zone relation plays in the cache.
@@ -207,12 +231,13 @@ func ClassifyWay(tags osm.Tags) (kind WayKind, ok bool) {
 	return 0, false
 }
 
-// ClassifyRelation returns every role a relation plays. Only boundary and
-// multipolygon relations can be zones, buildings or areas; associatedStreet and
-// route relations carry name translations. All applicable bits are set, so the
-// generator can apply its own precedence (area, then building). Zone relations
-// are streamed separately by IterZones; the RelationZone bit stays for source
-// classification and tests.
+// ClassifyRelation returns every geometry role a relation plays. Only boundary
+// and multipolygon relations can be zones, buildings or areas. All applicable
+// bits are set, so the generator can apply its own precedence (area, then
+// building). Zone relations are streamed separately by IterZones; the
+// RelationZone bit stays for source classification and tests. Name translations
+// are not a geometry role and come from IterTranslations instead, so
+// associatedStreet and route relations classify as nothing here.
 func ClassifyRelation(tags osm.Tags) RelationKinds {
 	var kinds RelationKinds
 
@@ -231,8 +256,6 @@ func ClassifyRelation(tags osm.Tags) RelationKinds {
 		if _, ok := ClassifyZone(tags); ok {
 			kinds |= RelationKinds(RelationZone)
 		}
-	case "associatedStreet", "route":
-		kinds |= RelationKinds(RelationTranslation)
 	}
 
 	return kinds

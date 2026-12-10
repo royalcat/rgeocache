@@ -16,12 +16,26 @@ import (
 
 // Repository is an osmrepo.Repository backed by an osmpbfdb database.
 type Repository struct {
-	db osmpbfdb.OsmDB
+	db     osmpbfdb.OsmDB
+	locale string
+}
+
+// Option configures a PBF repository.
+type Option func(*Repository)
+
+// WithLocale sets the OSM locale key used by IterTranslations, for example
+// "ru", "be", "zh-Hans" or "sr-Latn". Empty disables the translation stream.
+func WithLocale(locale string) Option {
+	return func(r *Repository) { r.locale = locale }
 }
 
 // New wraps db as an osmrepo.Repository.
-func New(db osmpbfdb.OsmDB) *Repository {
-	return &Repository{db: db}
+func New(db osmpbfdb.OsmDB, opts ...Option) *Repository {
+	r := &Repository{db: db}
+	for _, opt := range opts {
+		opt(r)
+	}
+	return r
 }
 
 var _ osmrepo.Repository = (*Repository)(nil)
@@ -67,8 +81,9 @@ func (r *Repository) IterWays() iter.Seq2[osmrepo.Way, error] {
 	}
 }
 
-// IterRelations yields the relations the generator consumes, classified by
-// kind, in relation id order.
+// IterRelations yields the geometry relations the generator consumes,
+// classified by kind, in relation id order. Name-translation relations are not
+// geometry and come from IterTranslations.
 func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
 	return func(yield func(osmrepo.Relation, error) bool) {
 		for rel, err := range r.db.IterRelations() {
@@ -84,6 +99,38 @@ func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
 				continue
 			}
 			if !yield(osmrepo.Relation{Object: rel, Kinds: kinds}, nil) {
+				return
+			}
+		}
+	}
+}
+
+// IterTranslations yields the name translations carried by associatedStreet
+// and route relations, in relation id order. An empty locale yields an empty
+// stream without scanning the database.
+func (r *Repository) IterTranslations() iter.Seq2[osmrepo.NameTranslation, error] {
+	return func(yield func(osmrepo.NameTranslation, error) bool) {
+		if r.locale == "" {
+			return
+		}
+		for rel, err := range r.db.IterRelations() {
+			if err != nil {
+				yield(osmrepo.NameTranslation{}, err)
+				return
+			}
+			if rel == nil {
+				continue
+			}
+			switch rel.Tags.Find("type") {
+			case "associatedStreet", "route":
+			default:
+				continue
+			}
+			translation, ok := osmrepo.LocalizedPair(rel.Tags, r.locale)
+			if !ok {
+				continue
+			}
+			if !yield(translation, nil) {
 				return
 			}
 		}

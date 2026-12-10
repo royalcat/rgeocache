@@ -9,13 +9,15 @@
 // therefore reports every id as missing.
 //
 // IterRelations reads the boundary and multipolygon relations the generator
-// consumes (addressable buildings, industrial/quarry and protected areas) and,
+// consumes (addressable buildings, industrial/quarry and protected areas).
+// Relation geometry is assembled from the member ways returned by way(r); each
+// assembled MultiPolygon is recorded before the relation is yielded, so
+// RelationPolygon can serve the generator's workers. IterTranslations reads,
 // when Config.Locale is set, the associatedStreet and route relations that
-// carry name translations. Relation geometry is assembled from the member ways
-// returned by way(r); each assembled MultiPolygon is recorded before the
-// relation is yielded, so RelationPolygon can serve the generator's workers.
-// The relation scan is global for translations, so it runs once and is replayed
-// on later IterRelations calls instead of reissuing the queries.
+// carry name translations into osmrepo.NameTranslation pairs. The relation
+// scan is replayed on later IterRelations calls instead of reissuing the
+// geometry queries; the translation scan is cached separately because it is
+// global and expensive.
 //
 // IterZones reads the admin (admin_level 2/4) and place relations that feed the
 // border trees and the zone output. Zone relations are discovered separately
@@ -186,12 +188,16 @@ type Repository struct {
 	planMu     sync.Mutex
 	planCounts map[string]tileCount
 
-	// The relation scan is expensive and global (translations carry no bbox),
-	// so it runs once and is replayed: the generator calls IterRelations for
-	// the fill-cache pass and again for the parse pass.
-	relOnce sync.Once
-	relList []osmrepo.Relation
-	relErr  error
+	// The relation scan and the translation scan are expensive and global, so
+	// each runs once and is replayed: the generator calls IterRelations for
+	// the fill-cache pass and again for the parse pass, and may call
+	// IterTranslations once.
+	relOnce   sync.Once
+	relList   []osmrepo.Relation
+	relErr    error
+	transOnce sync.Once
+	transList []osmrepo.NameTranslation
+	transErr  error
 
 	// Zone discovery is several queries and the generator calls IterZones
 	// once, so its result is cached as well.

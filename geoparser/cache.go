@@ -2,33 +2,20 @@ package geoparser
 
 import (
 	"github.com/paulmach/orb/simplify"
-	"github.com/paulmach/osm"
 	"github.com/royalcat/rgeocache/geomodel"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
-// localizationPair returns the official -> localized name translation carried
-// by tags, if any.
-func (f *GeoGen) localizationPair(tags osm.Tags) (official, localized string) {
-	officialName := tags.Find(nameKey)
-	localizedName := tags.Find(nameKey + ":" + f.config.PreferredLocalization)
-	if officialName != "" && localizedName != "" && officialName != localizedName {
-		return officialName, localizedName
-	}
-	return "", ""
-}
-
-// applyLocalization records a name translation carried by tags. It is called in
-// source order from a single goroutine.
+// applyTranslation records a name translation. It is called in source order
+// from a single goroutine.
 //
 // When two objects translate the same official name differently, the first in
 // source order wins, and the conflict is counted.
-func (f *GeoGen) applyLocalization(tags osm.Tags) {
-	official, localized := f.localizationPair(tags)
-	if official == "" {
+func (f *GeoGen) applyTranslation(translation osmrepo.NameTranslation) {
+	if translation.Official == "" {
 		return
 	}
-	if existing, loaded := f.localizationCache.LoadOrStore(official, localized); loaded && existing != localized {
+	if existing, loaded := f.localizationCache.LoadOrStore(translation.Official, translation.Localized); loaded && existing != translation.Localized {
 		f.localizationConflicts++
 	}
 }
@@ -53,12 +40,13 @@ func (f *GeoGen) cacheZone(zone osmrepo.Zone) {
 		f.log.With("id", zone.ID).With("name", name).Warn("Zero bound place")
 	}
 
-	// Zone tags carried name translations into the localization cache in the
-	// original relation pass, but only when the border polygon was usable.
-	// Countries never did: their zone output is the only consumer of their
-	// tags.
+	// Zone tags carry name translations into the localization cache, but only
+	// when the border polygon is usable. Countries never did: their zone
+	// output is the only consumer of their tags.
 	if usable && zone.Kind != osmrepo.ZoneCountry {
-		f.applyLocalization(zone.Tags)
+		if translation, ok := osmrepo.LocalizedPair(zone.Tags, f.config.PreferredLocalization); ok {
+			f.applyTranslation(translation)
+		}
 	}
 
 	switch zone.Kind {
