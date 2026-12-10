@@ -14,7 +14,6 @@ import (
 
 	"github.com/paulmach/orb"
 	"github.com/paulmach/osm"
-	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
 const testTimestamp = "2026-01-02T03:04:05Z"
@@ -530,17 +529,11 @@ func TestQueriesHaveNoTrailingSemicolon(t *testing.T) {
 		"polygon ways":  repo.polygonWaysSQL(0),
 		"relations":     repo.relationGeometrySQL(0),
 		"localizations": repo.relationLocalizationSQL(0),
+		"counts":        repo.countsSQL(),
 	}
 	for name, query := range queries {
 		if strings.HasSuffix(strings.TrimSpace(query), ";") {
 			t.Errorf("%s query ends with a semicolon:\n%s", name, query)
 		}
-	}
-}
-
-func TestCountsAreZero(t *testing.T) {
-	repo := newTestRepository(t, "http://127.0.0.1:1", nil)
-	if got := repo.Counts(); got != (osmrepo.Counts{}) {
-		t.Errorf("Counts = %+v, want zero", got)
 	}
 }

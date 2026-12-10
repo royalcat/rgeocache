@@ -783,9 +783,6 @@ func TestStubs(t *testing.T) {
 		}
 	}
 
-	if got := repo.Counts(); got != (osmrepo.Counts{}) {
-		t.Errorf("Counts = %+v, want zero", got)
-	}
 	if got := repo.Stats(); got != (osmrepo.CoordCacheStats{}) {
 		t.Errorf("Stats = %+v, want zero", got)
 	}

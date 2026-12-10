@@ -221,7 +221,61 @@ func (r *Repository) zoneFetchQuery(ids []int64) string {
 // whose relation members lie outside it. The locale is validated in New, so it
 // is safe to embed in the name:<locale> tag key.
 func (r *Repository) translationsQuery() string {
+	return r.queryPrefix() + r.translationSelector() + ";out tags;"
+}
+
+// translationSelector is the relation selector shared by the translation
+// stream and its count query. The locale is validated in New.
+func (r *Repository) translationSelector() string {
+	return `rel["type"~"^(associatedStreet|route)$"]["name"]["name:` + r.locale + `"]`
+}
+
+// The count queries below mirror the selectors of the streams they measure and
+// replace their output statement with out count, which asks the endpoint for
+// the element totals alone instead of the objects themselves. See Counts.
+
+// addressNodesCountQuery counts the addressable nodes inside the bbox.
+func (r *Repository) addressNodesCountQuery() string {
 	return r.queryPrefix() +
-		`rel["type"~"^(associatedStreet|route)$"]["name"]["name:` + r.locale + `"];` +
-		"out tags;"
+		`node["addr:housenumber"]["addr:street"]["building"]` + r.bboxClause() +
+		";out count;"
+}
+
+// roadWaysCountQuery counts the cached highway ways inside the bbox.
+func (r *Repository) roadWaysCountQuery() string {
+	return r.queryPrefix() +
+		`way["highway"~"` + highwayPattern + `"]` + r.bboxClause() +
+		";out count;"
+}
+
+// buildingWaysCountQuery counts the addressable building ways inside the bbox.
+func (r *Repository) buildingWaysCountQuery() string {
+	return r.queryPrefix() +
+		`way["building"]["addr:housenumber"]["addr:street"]` + r.bboxClause() +
+		";out count;"
+}
+
+// buildingRelationsCountQuery counts the addressable building relations inside
+// the bbox.
+func (r *Repository) buildingRelationsCountQuery() string {
+	return r.queryPrefix() +
+		"rel" + relationTypeFilter + `["building"]["addr:housenumber"]["addr:street"]` + r.bboxClause() +
+		";out count;"
+}
+
+// areaRelationsCountQuery counts the industrial/quarry and protected area
+// relations inside the bbox. The union deduplicates a relation matched by both
+// selectors, so out count reports the size of the classified area stream.
+func (r *Repository) areaRelationsCountQuery() string {
+	bbox := r.bboxClause()
+	return r.queryPrefix() +
+		"(rel" + relationTypeFilter + `["landuse"~"^(quarry|industrial)$"]` + bbox + ";" +
+		"rel" + relationTypeFilter + `["boundary"="protected_area"]` + bbox + ";);" +
+		"out count;"
+}
+
+// translationsCountQuery counts the name-translation relations. Like the
+// translation stream it has no bbox; the locale is validated in New.
+func (r *Repository) translationsCountQuery() string {
+	return r.queryPrefix() + r.translationSelector() + ";out count;"
 }

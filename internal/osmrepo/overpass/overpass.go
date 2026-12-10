@@ -174,6 +174,12 @@ type Repository struct {
 	mu        sync.Mutex
 	timestamp string // first non-empty osm3s.timestamp_osm_base seen
 
+	// Counts runs one out count query per stream. The result (including a
+	// failure, which leaves the affected stream at zero) is cached so the
+	// progress stages that ask cannot repeat the queries.
+	countsOnce sync.Once
+	counts     osmrepo.Counts
+
 	// The relation scan is expensive and global (translations carry no bbox),
 	// so it runs once and is replayed: the generator calls IterRelations for
 	// the fill-cache pass and again for the parse pass.
@@ -308,10 +314,6 @@ func validateBBox(b orb.Bound) error {
 	}
 	return nil
 }
-
-// Counts always returns zero: Overpass has no cheap count and the generator
-// only uses counts for progress output.
-func (r *Repository) Counts() osmrepo.Counts { return osmrepo.Counts{} }
 
 // Stats reports no coordinate cache: Overpass ways carry their coordinates.
 func (r *Repository) Stats() osmrepo.CoordCacheStats { return osmrepo.CoordCacheStats{} }

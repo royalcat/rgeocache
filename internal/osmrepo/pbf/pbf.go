@@ -189,12 +189,22 @@ func (r *Repository) NodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) error
 
 // Counts reports the database's object counts as overestimates: the database
 // does not know which objects classify as relevant without a scan, and the
-// counts only drive progress output.
+// counts only drive progress output. Every classified stream therefore gets the
+// count of the object type it is drawn from, without any extra scan: the node
+// count covers address nodes, the way count covers both roads and buildings,
+// and the relation count covers every relation kind.
 func (r *Repository) Counts() osmrepo.Counts {
+	nodes := r.db.CountNodes()
+	ways := r.db.CountWays()
+	relations := r.db.CountRelations()
 	return osmrepo.Counts{
-		AddressNodes:  r.db.CountNodes(),
-		RoadWays:      r.db.CountWays(),
-		ZoneRelations: r.db.CountRelations(),
+		AddressNodes:         nodes,
+		RoadWays:             ways,
+		BuildingWays:         ways,
+		ZoneRelations:        relations,
+		BuildingRelations:    relations,
+		AreaRelations:        relations,
+		TranslationRelations: relations,
 	}
 }
 

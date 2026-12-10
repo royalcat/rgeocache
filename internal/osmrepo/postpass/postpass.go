@@ -113,6 +113,12 @@ type Repository struct {
 	mu        sync.Mutex
 	timestamp string // first non-empty replication timestamp seen
 
+	// Counts runs one aggregate query over the bbox; the repository caches
+	// the result (including a failure, which reports zero) so the two progress
+	// stages that ask do not repeat it.
+	countsOnce sync.Once
+	counts     osmrepo.Counts
+
 	// polys holds the geometry of the relations yielded by the current
 	// IterRelations call. Workers resolve it through RelationPolygon, possibly
 	// while the iterator's coroutine is still fetching pages.
@@ -210,10 +216,6 @@ func validateBBox(b orb.Bound) error {
 	}
 	return nil
 }
-
-// Counts always returns zero: Postpass does not expose a cheap count and the
-// generator only uses counts for progress.
-func (r *Repository) Counts() osmrepo.Counts { return osmrepo.Counts{} }
 
 // NodeCoords implements osmrepo.Repository. Postpass ways carry their node
 // coordinates, so the generator never needs a separate lookup; every id is
