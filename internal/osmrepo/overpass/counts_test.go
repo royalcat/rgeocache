@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
@@ -114,6 +115,52 @@ func TestCountsQueriesAndMapping(t *testing.T) {
 		if !strings.Contains(got, "out count;") {
 			t.Errorf("count query has no out count statement:\n%s", got)
 		}
+	}
+}
+
+func TestCountsRetriesOverpassErrorPage(t *testing.T) {
+	var mu sync.Mutex
+	requests := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req := capturePost(t, r)
+		mu.Lock()
+		requests++
+		attempt := requests
+		mu.Unlock()
+		if attempt == 1 {
+			// Overpass reports runtime errors as an HTML page with status 200.
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w,
+				`<?xml version="1.0"?><html><body><p><strong style="color:#FF0000">Error</strong>: runtime error: Query timed out</p></body></html>`)
+			return
+		}
+		writeOverpass(t, w, testTimestamp, countResponse(t, req.data))
+	}))
+	defer srv.Close()
+
+	repo := newTestRepository(t, srv.URL, func(c *Config) {
+		c.MaxRetries = 1
+		c.RetryDelay = time.Millisecond
+	})
+
+	want := osmrepo.Counts{
+		AddressNodes:      11,
+		RoadWays:          7,
+		BuildingWays:      5,
+		BuildingRelations: 3,
+		AreaRelations:     2,
+	}
+	if got := repo.Counts(); got != want {
+		t.Errorf("Counts = %+v, want %+v", got, want)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	// First address count fails and is retried; the other four streams follow.
+	if requests != 6 {
+		t.Errorf("requests = %d, want 6 (one retry plus five count queries)", requests)
 	}
 }
 

@@ -376,8 +376,11 @@ func (r *Repository) Close() error {
 }
 
 // query posts one Overpass QL program and returns its raw elements. Retryable
-// responses (429 and 5xx) are retried maxRetries times with backoff, honoring
-// Retry-After seconds; any other HTTP error fails immediately.
+// responses (429, 5xx, and HTTP 200 Overpass error pages) are retried
+// maxRetries times with backoff, honoring Retry-After seconds; any other
+// failure, including a JSON remark, fails immediately. Overpass reports runtime
+// errors such as timeouts or overload as an HTML page with status 200, so those
+// must be retried like a transient server error.
 func (r *Repository) query(ctx context.Context, ql string) ([]json.RawMessage, error) {
 	body := url.Values{"data": {ql}}.Encode()
 
@@ -411,8 +414,8 @@ func (r *Repository) query(ctx context.Context, ql string) ([]json.RawMessage, e
 }
 
 // queryOnce performs one HTTP attempt. retry reports whether the response is
-// transient (429 or 5xx); retryAfter is set when the server sent a usable
-// Retry-After value.
+// transient (429, 5xx or an HTTP 200 Overpass error page); retryAfter is set
+// when the server sent a usable Retry-After value.
 func (r *Repository) queryOnce(ctx context.Context, body string) (elements []json.RawMessage, retry bool, retryAfter *time.Duration, err error) {
 	reqCtx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
@@ -451,7 +454,7 @@ func (r *Repository) queryOnce(ctx context.Context, body string) (elements []jso
 
 	var env response
 	if err := json.Unmarshal(respBody, &env); err != nil {
-		return nil, false, nil, fmt.Errorf("overpass: decode response: %w (body %s)", err, truncateBody(respBody))
+		return nil, true, nil, fmt.Errorf("overpass: decode response: %w (body %s)", err, truncateBody(respBody))
 	}
 	if env.Remark != "" {
 		return nil, false, nil, fmt.Errorf("overpass: query remark: %s (body %s)", env.Remark, truncateBody(respBody))
