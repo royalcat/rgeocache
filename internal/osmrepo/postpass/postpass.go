@@ -1,5 +1,6 @@
-// Package postpass implements osmrepo.RawRepository on top of a Postpass
-// (https://postpass.geofabrik.de) SQL endpoint.
+// Package postpass implements both osmrepo.RawRepository and the projected
+// osmrepo.Repository on top of a Postpass (https://postpass.geofabrik.de) SQL
+// endpoint.
 //
 // IterAddressNodes reads postpass_point. IterWays merges postpass_line and
 // postpass_polygon, so every way carries the generator's exact OSM node ids and
@@ -14,7 +15,16 @@
 //
 // Every stream is classified with the shared osmrepo rules before it is
 // yielded, so the generator sees the same way and relation kinds as it does
-// from a PBF file.
+// from a PBF file. The projected domain streams (IterAddressPoints,
+// IterWayFeatures, IterRelationFeatures) apply the shared osmrepo projection
+// helpers to the same raw streams, so generation does not need the adapter.
+//
+// The queries return a projected tags object instead of the full tags column:
+// only the keys the classification and the projections read are selected (see
+// tags.go), so responses stay small. The only tags restored client-side are the
+// relation type, which Postpass reads into a flex variable and therefore does
+// not store, and no others; a consumer of the raw interface sees the projected
+// tag set, not the full OSM tags.
 //
 // Postpass runs osm2pgsql flex, which reads the relation type into a variable,
 // so the tags stored in postpass_polygon do not contain a type tag. The table
@@ -132,8 +142,6 @@ type Repository struct {
 	polysMu sync.RWMutex
 	polys   map[int64]orb.MultiPolygon
 }
-
-var _ osmrepo.RawRepository = (*Repository)(nil)
 
 // response is the Postpass answer envelope returned with options[geojson]=false.
 type response struct {

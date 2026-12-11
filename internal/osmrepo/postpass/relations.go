@@ -49,11 +49,12 @@ var localePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // merely touches the bbox would scatter points across the whole world.
 // Building relations keep their full geometry because the generator only uses
 // their centroid. The CASE returns the same column the query would have
-// returned without clipping; it is still WKB/base64 encoded.
+// returned without clipping; it is still WKB/base64 encoded. The tags column
+// is projected to the keys the relation classification and projections read.
 func (r *Repository) relationGeometrySQL(last int64) string {
 	env := envelopeExpr(r.bbox)
 	return "SELECT p.osm_id AS id,\n" +
-		"       p.tags AS tags,\n" +
+		"       " + tagProjection("p.tags", r.relationTagKeys()) + ",\n" +
 		"       encode(ST_AsBinary(\n" +
 		"         CASE WHEN p.tags->>'landuse' IN ('quarry','industrial')\n" +
 		"                   OR p.tags->>'boundary' = 'protected_area'\n" +
@@ -83,11 +84,12 @@ func (r *Repository) relationGeometrySQL(last int64) string {
 // geometry query: && bounds the GiST scan, ST_Intersects drops a mere bbox
 // overlap on the other side of the planet. County and region levels plus the
 // settlement place values mirror osmrepo.ClassifyZone; the classifier still
-// decides after the row is decoded.
+// decides after the row is decoded. The tags column is projected to the zone
+// keys only.
 func (r *Repository) zoneGeometrySQL(last int64) string {
 	env := envelopeExpr(r.bbox)
 	return "SELECT p.osm_id AS id,\n" +
-		"       p.tags AS tags,\n" +
+		"       " + tagProjection("p.tags", r.zoneTagKeys()) + ",\n" +
 		"       encode(ST_AsBinary(p.geom), 'base64') AS geom\n" +
 		"FROM postpass_polygon p\n" +
 		"WHERE p.osm_type = 'R'\n" +
@@ -104,7 +106,8 @@ func (r *Repository) zoneGeometrySQL(last int64) string {
 
 // relationLocalizationSQL selects one page of name-translation relations,
 // ordered and keyset-paginated by id. The locale is validated in New, so it is
-// safe to embed in the name:<locale> tag key.
+// safe to embed in the name:<locale> tag key; the tags column is projected to
+// the type and name pair the translation projection reads.
 //
 // planet_osm_rels has no spatial column, so this query cannot use the bbox and
 // scans the middle table in id order. Pagination bounds the memory and answer
@@ -112,7 +115,8 @@ func (r *Repository) zoneGeometrySQL(last int64) string {
 // the last matching id. IterTranslations only issues it when Config.Locale is
 // set.
 func (r *Repository) relationLocalizationSQL(last int64) string {
-	return "SELECT id, tags\n" +
+	return "SELECT id,\n" +
+		"       " + tagProjection("tags", r.translationTagKeys()) + "\n" +
 		"FROM planet_osm_rels\n" +
 		"WHERE tags->>'type' IN ('associatedStreet','route')\n" +
 		"  AND tags ? 'name'\n" +

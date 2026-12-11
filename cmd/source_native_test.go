@@ -8,7 +8,9 @@ import (
 	"github.com/paulmach/orb"
 	"github.com/paulmach/osm"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
+	"github.com/royalcat/rgeocache/internal/osmrepo/overpass"
 	"github.com/royalcat/rgeocache/internal/osmrepo/pbf"
+	"github.com/royalcat/rgeocache/internal/osmrepo/postpass"
 )
 
 // fakeOsmDB is an empty osmpbfdb.OsmDB that counts Close calls.
@@ -44,8 +46,8 @@ func (d *fakeOsmDB) Close() error {
 	return nil
 }
 
-// rawOnly is an osmrepo.RawRepository with no objects, standing in for the
-// Postpass and Overpass sources that still need the adapter.
+// rawOnly is an osmrepo.RawRepository with no objects, standing in for a
+// source that only implements the raw interface and still needs the adapter.
 type rawOnly struct {
 	closes int
 }
@@ -113,8 +115,52 @@ func TestProjectedRepositoryUsesNativePBF(t *testing.T) {
 	}
 }
 
-// TestProjectedRepositoryWrapsRawSource checks that a source which only
-// implements the raw interface (Postpass, Overpass) still gets the adapter.
+// TestProjectedRepositoryUsesNativePostpass checks that Postpass is used as its
+// own projected repository: generation does not go through the adapter.
+func TestProjectedRepositoryUsesNativePostpass(t *testing.T) {
+	raw, err := postpass.New(postpass.Config{
+		URL:    "http://example.test/api",
+		BBox:   orb.Bound{Min: orb.Point{-1, -1}, Max: orb.Point{1, 1}},
+		Locale: "ru",
+	})
+	if err != nil {
+		t.Fatalf("postpass.New: %v", err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+
+	repo := projectedRepository(raw, "ru")
+	native, ok := repo.(*postpass.Repository)
+	if !ok {
+		t.Fatalf("projected repository is %T, want the native *postpass.Repository", repo)
+	}
+	if native != raw {
+		t.Fatal("projected repository is a different Postpass repository")
+	}
+}
+
+// TestProjectedRepositoryWrapsOverpass checks that Overpass, which only
+// implements the raw interface, still gets the adapter.
+func TestProjectedRepositoryWrapsOverpass(t *testing.T) {
+	raw, err := overpass.New(overpass.Config{
+		URL:  "http://example.test/api",
+		BBox: orb.Bound{Min: orb.Point{-1, -1}, Max: orb.Point{1, 1}},
+	})
+	if err != nil {
+		t.Fatalf("overpass.New: %v", err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+
+	repo := projectedRepository(raw, "ru")
+	if _, ok := repo.(*osmrepo.Projector); !ok {
+		t.Fatalf("projected repository is %T, want a *osmrepo.Projector", repo)
+	}
+	if err := repo.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+// TestProjectedRepositoryWrapsRawSource checks that a bare source which only
+// implements the raw interface still gets the adapter.
 func TestProjectedRepositoryWrapsRawSource(t *testing.T) {
 	raw := &rawOnly{}
 	repo := projectedRepository(raw, "ru")

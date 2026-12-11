@@ -33,12 +33,13 @@ const (
 // ordered and keyset-paginated by osm_id. The bbox test is exact: && bounds
 // the rows through the GiST index and ST_Intersects drops a way whose bounding
 // box overlaps but whose line does not enter the envelope. A kept way is
-// returned whole, never clipped.
+// returned whole, never clipped. The tags column is projected to the keys the
+// way classification and projections read.
 func (r *Repository) lineWaysSQL(last int64) string {
 	env := envelopeExpr(r.bbox)
 	return "SELECT l.osm_id AS id,\n" +
 		"       w.nodes AS node_ids,\n" +
-		"       w.tags AS tags,\n" +
+		"       " + tagProjection("w.tags", r.wayTagKeys()) + ",\n" +
 		"       encode(ST_AsBinary(l.geom), 'base64') AS geom\n" +
 		"FROM postpass_line l\n" +
 		"JOIN planet_osm_ways w ON w.id = l.osm_id\n" +
@@ -55,12 +56,12 @@ func (r *Repository) lineWaysSQL(last int64) string {
 // polygonWaysSQL selects one page of polygon ways inside the configured bbox,
 // ordered and keyset-paginated by osm_id. As in lineWaysSQL, && keeps the GiST
 // index bound and ST_Intersects makes the box test exact; the polygon is
-// returned whole.
+// returned whole and the tags column is projected like the line query's.
 func (r *Repository) polygonWaysSQL(last int64) string {
 	env := envelopeExpr(r.bbox)
 	return "SELECT p.osm_id AS id,\n" +
 		"       w.nodes AS node_ids,\n" +
-		"       w.tags AS tags,\n" +
+		"       " + tagProjection("w.tags", r.wayTagKeys()) + ",\n" +
 		"       encode(ST_AsBinary(p.geom), 'base64') AS geom\n" +
 		"FROM postpass_polygon p\n" +
 		"JOIN planet_osm_ways w ON w.id = p.osm_id\n" +

@@ -14,12 +14,13 @@ import (
 )
 
 // nodesSQL selects one page of address nodes inside the configured bbox,
-// ordered and keyset-paginated by osm_id.
+// ordered and keyset-paginated by osm_id. The tags column is projected to the
+// keys the classification and the address-point projection read.
 func (r *Repository) nodesSQL(last int64) string {
 	return "SELECT osm_id AS id,\n" +
 		"       ST_X(geom) AS lon,\n" +
 		"       ST_Y(geom) AS lat,\n" +
-		"       tags AS tags\n" +
+		"       " + tagProjection("tags", r.addressTagKeys()) + "\n" +
 		"FROM postpass_point\n" +
 		"WHERE tags ? 'addr:housenumber'\n" +
 		"  AND tags ? 'addr:street'\n" +
