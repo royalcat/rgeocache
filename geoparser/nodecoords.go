@@ -29,18 +29,19 @@ var nodeScratchPool = sync.Pool{New: func() any { return new(nodeScratch) }}
 func getNodeScratch() *nodeScratch  { return nodeScratchPool.Get().(*nodeScratch) }
 func putNodeScratch(s *nodeScratch) { nodeScratchPool.Put(s) }
 
-// resolveNodes returns the location of every node of a way, in order. Nodes
-// that carry their own coordinates (Postpass ways) are used as they are; the
-// rest are looked up in the repository in one batch, which lets the source
-// serve consecutive nodes from the same decoded block.
+// resolveNodes returns the location of every node of a projected way, in
+// order. Nodes that carry their own coordinates (Postpass and Overpass ways)
+// are used as they are; the rest are looked up through the repository's
+// transitional NodeResolver in one batch, which lets the source serve
+// consecutive nodes from the same decoded block.
 //
 // The result aliases s and is valid until s is reused or returned to the pool.
-func (f *GeoGen) resolveNodes(nodes osm.WayNodes, s *nodeScratch) []resolvedNode {
+func (f *GeoGen) resolveNodes(nodes []osmrepo.RoadNode, s *nodeScratch) []resolvedNode {
 	out := slices.Grow(s.out[:0], len(nodes))[:len(nodes)]
 	ids, idx := s.ids[:0], s.idx[:0]
 
 	for i, n := range nodes {
-		if n.Lat != 0 && n.Lon != 0 {
+		if n.Found {
 			out[i] = resolvedNode{lon: n.Lon, lat: n.Lat, ok: true}
 			continue
 		}
@@ -51,7 +52,14 @@ func (f *GeoGen) resolveNodes(nodes osm.WayNodes, s *nodeScratch) []resolvedNode
 
 	if len(ids) > 0 {
 		s.coords = slices.Grow(s.coords[:0], len(ids))[:len(ids)]
-		err := f.repo.NodeCoords(ids, s.coords)
+		var err error
+		if resolver, ok := f.repo.(osmrepo.NodeResolver); ok {
+			err = resolver.NodeCoords(ids, s.coords)
+		} else {
+			for i := range s.coords {
+				s.coords[i] = osmrepo.NodeCoord{}
+			}
+		}
 		for j, c := range s.coords {
 			switch {
 			case !c.Found:

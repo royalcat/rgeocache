@@ -10,7 +10,7 @@ import (
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
-// emptySource is an osmrepo.Repository with no objects.
+// emptySource is an osmrepo.RawRepository with no objects.
 type emptySource struct{}
 
 func (emptySource) IterAddressNodes() iter.Seq2[*osm.Node, error] {
@@ -62,14 +62,14 @@ func TestCacheDateCreated(t *testing.T) {
 	sourceDate := time.Date(2026, 6, 7, 8, 9, 10, 0, time.UTC)
 
 	t.Run("configured wins", func(t *testing.T) {
-		got := cacheDateCreated(configured, datedSource{date: sourceDate})
+		got := cacheDateCreated(configured, osmrepo.NewProjector(datedSource{date: sourceDate}, ""))
 		if !got.Equal(configured) {
 			t.Fatalf("date = %v, want %v", got, configured)
 		}
 	})
 
 	t.Run("source date", func(t *testing.T) {
-		got := cacheDateCreated(time.Time{}, datedSource{date: sourceDate})
+		got := cacheDateCreated(time.Time{}, osmrepo.NewProjector(datedSource{date: sourceDate}, ""))
 		if !got.Equal(sourceDate) {
 			t.Fatalf("date = %v, want %v", got, sourceDate)
 		}
@@ -77,7 +77,7 @@ func TestCacheDateCreated(t *testing.T) {
 
 	t.Run("zero source date falls back to now", func(t *testing.T) {
 		before := time.Now()
-		got := cacheDateCreated(time.Time{}, datedSource{})
+		got := cacheDateCreated(time.Time{}, osmrepo.NewProjector(datedSource{}, ""))
 		after := time.Now()
 		if got.Before(before) || got.After(after) {
 			t.Fatalf("date = %v, want between %v and %v", got, before, after)
@@ -86,7 +86,7 @@ func TestCacheDateCreated(t *testing.T) {
 
 	t.Run("empty repository metadata falls back to now", func(t *testing.T) {
 		before := time.Now()
-		got := cacheDateCreated(time.Time{}, emptySource{})
+		got := cacheDateCreated(time.Time{}, osmrepo.NewProjector(emptySource{}, ""))
 		after := time.Now()
 		if got.Before(before) || got.After(after) {
 			t.Fatalf("date = %v, want between %v and %v", got, before, after)

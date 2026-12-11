@@ -120,7 +120,7 @@ func TestZoneDiscoveryAndDecoding(t *testing.T) {
 					`{"type":"multipolygon","place":"village","name":"Village"}`,
 					memberElement("way", 603, "outer")),
 				relationElement(901,
-					`{"type":"boundary","boundary":"administrative","admin_level":"2","name":"Country"}`,
+					`{"type":"boundary","boundary":"administrative","admin_level":"2","name":"Country","name:ru":"Страна"}`,
 					memberElement("way", 601, "outer")),
 				relationElement(902,
 					`{"type":"multipolygon","place":"town","landuse":"industrial","building":"yes","addr:housenumber":"1","addr:street":"A","name":"Mixed Town"}`,
@@ -136,7 +136,10 @@ func TestZoneDiscoveryAndDecoding(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	repo := newTestRepository(t, srv.URL, func(c *Config) { c.ZoneSampleGrid = 1 })
+	repo := newTestRepository(t, srv.URL, func(c *Config) {
+		c.ZoneSampleGrid = 1
+		c.Locale = "ru"
+	})
 
 	zones, err := collectZones(t, repo)
 	if err != nil {
@@ -173,11 +176,14 @@ func TestZoneDiscoveryAndDecoding(t *testing.T) {
 		}
 	}
 
-	if got := zones[0].Tags.Find("name"); got != "Country" {
+	if got := zones[0].Names.Official; got != "Country" {
 		t.Errorf("zone 901 name = %q, want Country", got)
 	}
-	if got := zones[1].Tags.Find("name"); got != "Mixed Town" {
+	if got := zones[1].Names.Official; got != "Mixed Town" {
 		t.Errorf("zone 902 name = %q, want Mixed Town", got)
+	}
+	if got := zones[0].Names.Localized; got != "Страна" {
+		t.Errorf("zone 901 localized name = %q, want Страна", got)
 	}
 
 	for id, wantBound := range map[int64]orb.Bound{
@@ -292,7 +298,10 @@ func TestZoneDiscoveryWithoutIDsSkipsFetch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	repo := newTestRepository(t, srv.URL, func(c *Config) { c.ZoneSampleGrid = 1 })
+	repo := newTestRepository(t, srv.URL, func(c *Config) {
+		c.ZoneSampleGrid = 1
+		c.Locale = "ru"
+	})
 	zones, err := collectZones(t, repo)
 	if err != nil {
 		t.Fatalf("IterZones: %v", err)

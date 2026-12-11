@@ -75,42 +75,62 @@ const (
 	weightAreaProtected  = 2
 )
 
-func (f *GeoGen) parseNode(node *osm.Node) (geoPoint, bool) {
-	if osmrepo.IsAddressBuilding(node.Tags) {
-		point := orb.Point{node.Lon, node.Lat}
+// parseAddressPoint turns one projected address node into its cache point.
+func (f *GeoGen) parseAddressPoint(addr osmrepo.AddressPoint) geoPoint {
+	point := orb.Point{addr.Lon, addr.Lat}
 
-		return geoPoint{
-			Point:       point,
-			Weight:      weightBuilding,
-			Type:        cachemodel.GeoObjectBuilding,
-			Name:        f.localizedName(node.Tags),
-			Street:      f.localizedStreetName(node.Tags),
-			HouseNumber: unique.Make(node.Tags.Find("addr:housenumber")),
-			City:        f.localizedCityAddr(node.Tags, point),
-			Region:      f.localizedRegion(point),
-		}, true
+	return geoPoint{
+		Point:       point,
+		Weight:      weightBuilding,
+		Type:        cachemodel.GeoObjectBuilding,
+		Name:        f.localizedName(addr.Name),
+		Street:      f.localizedStreetName(addr.Street),
+		HouseNumber: unique.Make(addr.HouseNumber),
+		City:        f.localizedCityAddr(addr.City, point),
+		Region:      f.localizedRegion(point),
 	}
-
-	return geoPoint{}, false
 }
 
-// parseWay turns one classified way into its output batch.
-func (f *GeoGen) parseWay(way osmrepo.Way, claimSeq uint32) parseItem {
-	switch way.Kind {
-	case osmrepo.WayBuilding:
-		return parseItem{Points: f.parseWayBuilding(way.Object)}
-	case osmrepo.WayRoad:
-		return f.parseWayHighway(way.Object, claimSeq)
+// parseWayFeature turns one classified way feature into its output batch.
+func (f *GeoGen) parseWayFeature(feature osmrepo.WayFeature, claimSeq uint32) parseItem {
+	switch {
+	case feature.Road != nil:
+		return f.parseRoad(feature.Road, claimSeq)
+	case feature.Building != nil:
+		return parseItem{Points: f.parseBuilding(feature.Building)}
 	}
 
 	return parseItem{}
 }
 
-func (f *GeoGen) parseWayBuilding(way *osm.Way) []geoPoint {
-	log := f.log.With("type", "way", "id", way.ID)
+// parseBuilding dispatches a building to its way or relation path. A relation
+// building carries an assembled polygon; a way building carries its node ring.
+func (f *GeoGen) parseBuilding(building *osmrepo.Building) []geoPoint {
+	if len(building.WayNodes) > 0 {
+		return f.parseWayBuilding(building)
+	}
+	return f.parseRelationBuilding(building)
+}
 
-	point := f.calcWayCenter(way)
+func (f *GeoGen) parseWayBuilding(building *osmrepo.Building) []geoPoint {
+	log := f.log.With("type", "way", "id", building.ID)
 
+	scratch := getNodeScratch()
+	resolved := f.resolveNodes(building.WayNodes, scratch)
+	ring := make(orb.Ring, 0, len(resolved))
+	for _, node := range resolved {
+		if node.ok {
+			ring = append(ring, orb.Point{node.lon, node.lat})
+		}
+	}
+	putNodeScratch(scratch)
+
+	if len(ring) == 0 {
+		log.Warn("failed to calculate center for way")
+		return []geoPoint{}
+	}
+
+	point, _ := planar.CentroidArea(ring)
 	if point.X() == 0 && point.Y() == 0 {
 		log.Warn("failed to calculate center for way")
 		return []geoPoint{}
@@ -120,27 +140,15 @@ func (f *GeoGen) parseWayBuilding(way *osm.Way) []geoPoint {
 		Point:       point,
 		Weight:      weightBuilding,
 		Type:        cachemodel.GeoObjectBuilding,
-		Name:        f.localizedName(way.Tags),
-		Street:      f.localizedStreetName(way.Tags),
-		HouseNumber: unique.Make(way.Tags.Find("addr:housenumber")),
-		City:        f.localizedCityAddr(way.Tags, point),
+		Name:        f.localizedName(building.Name),
+		Street:      f.localizedStreetName(building.Street),
+		HouseNumber: unique.Make(building.HouseNumber),
+		City:        f.localizedCityAddr(building.City, point),
 		Region:      f.localizedRegion(point),
 	}}
 }
 
-// highwayClasses maps the OSM highway values kept in the cache to the class
-// byte stored on graph edges.
-var highwayClasses = map[string]uint8{
-	"motorway":     cachemodel.GraphClassMotorway,
-	"trunk":        cachemodel.GraphClassTrunk,
-	"primary":      cachemodel.GraphClassPrimary,
-	"secondary":    cachemodel.GraphClassSecondary,
-	"tertiary":     cachemodel.GraphClassTertiary,
-	"residential":  cachemodel.GraphClassResidential,
-	"unclassified": cachemodel.GraphClassUnclassified,
-}
-
-// parseWayHighway emits one point per way node occurrence and links consecutive
+// parseRoad emits one point per way node occurrence and links consecutive
 // occurrences into graph edges.
 //
 // Every occurrence is emitted, including nodes already seen on another way:
@@ -153,29 +161,24 @@ var highwayClasses = map[string]uint8{
 // points get unique synthetic node keys, so they are never merged with anything
 // else; the graph simplifier drops them again wherever the span is short
 // enough.
-func (f *GeoGen) parseWayHighway(way *osm.Way, claimSeq uint32) parseItem {
-	class, ok := highwayClasses[way.Tags.Find("highway")]
-	if !ok {
-		return parseItem{}
-	}
-
-	name := f.getHighwayName(way.Tags)
-	street := f.localizedStreetName(way.Tags)
+func (f *GeoGen) parseRoad(road *osmrepo.Road, claimSeq uint32) parseItem {
+	name := f.getHighwayName(road)
+	street := f.localizedStreetName(road.Street)
 	if street.Value() == "" {
 		street = unique.Make(name)
 		name = ""
 	}
 	nameHandle := unique.Make(name)
-	oneway := parseOneway(way.Tags)
+	oneway := road.Oneway
 
 	// The city from the way's tags is the same for every node of the way.
 	// Resolve it once; only ways without a tag-only city need the per-point
 	// place lookup.
-	city, cityFromTags := f.cityAddrFromTags(way.Tags)
+	city, cityFromTags := f.cityAddrFromTags(road.City)
 
 	out := parseItem{
-		Points: make([]geoPoint, 0, len(way.Nodes)),
-		Edges:  make([]edgeRef, 0, len(way.Nodes)),
+		Points: make([]geoPoint, 0, len(road.Nodes)),
+		Edges:  make([]edgeRef, 0, len(road.Nodes)),
 	}
 
 	var (
@@ -188,9 +191,9 @@ func (f *GeoGen) parseWayHighway(way *osm.Way, claimSeq uint32) parseItem {
 
 	scratch := getNodeScratch()
 	defer putNodeScratch(scratch)
-	resolved := f.resolveNodes(way.Nodes, scratch)
+	resolved := f.resolveNodes(road.Nodes, scratch)
 
-	for i, node := range way.Nodes {
+	for i, node := range road.Nodes {
 		lon, lat, ok := resolved[i].lon, resolved[i].lat, resolved[i].ok
 		if !ok {
 			continue
@@ -203,7 +206,7 @@ func (f *GeoGen) parseWayHighway(way *osm.Way, claimSeq uint32) parseItem {
 			Name:        name,
 			Street:      street,
 			HouseNumber: emptyHandle,
-			City:        f.cityAt(city, cityFromTags, way.Tags, point),
+			City:        f.cityAt(city, cityFromTags, road.City, point),
 			Region:      f.localizedRegion(point),
 			Weight:      weightRoad,
 			Type:        cachemodel.GeoObjectRoad,
@@ -225,7 +228,7 @@ func (f *GeoGen) parseWayHighway(way *osm.Way, claimSeq uint32) parseItem {
 					Name:        name,
 					Street:      street,
 					HouseNumber: emptyHandle,
-					City:        f.cityAt(city, cityFromTags, way.Tags, p),
+					City:        f.cityAt(city, cityFromTags, road.City, p),
 					Region:      f.localizedRegion(p),
 					Weight:      weightRoad,
 					Type:        cachemodel.GeoObjectRoad,
@@ -237,7 +240,7 @@ func (f *GeoGen) parseWayHighway(way *osm.Way, claimSeq uint32) parseItem {
 					ToLocal:   uint32(synthLocal),
 					Street:    street,
 					Name:      nameHandle,
-					Class:     class,
+					Class:     road.Class,
 					Oneway:    oneway,
 				})
 				fromLocal = synthLocal
@@ -248,7 +251,7 @@ func (f *GeoGen) parseWayHighway(way *osm.Way, claimSeq uint32) parseItem {
 				ToLocal:   uint32(local),
 				Street:    street,
 				Name:      nameHandle,
-				Class:     class,
+				Class:     road.Class,
 				Oneway:    oneway,
 			})
 		}
@@ -262,46 +265,16 @@ func (f *GeoGen) parseWayHighway(way *osm.Way, claimSeq uint32) parseItem {
 	return out
 }
 
-// parseOneway maps OSM oneway tagging to the graph direction enum. Roundabouts
-// are one-way by convention unless tagged otherwise.
-func parseOneway(tags osm.Tags) uint8 {
-	switch tags.Find("oneway") {
-	case "yes", "true", "1":
-		return cachemodel.GraphOnewayForward
-	case "-1", "reverse":
-		return cachemodel.GraphOnewayBackward
-	case "no", "false", "0", "reversible":
-		return cachemodel.GraphOnewayBoth
+// parseRelationFeature applies the generator's relation precedence to a
+// projected relation: a fillable area wins over an addressable building. Zones
+// are consumed by fillRelCache and produce no points here; name translations
+// are a separate stream and never reach this pass.
+func (f *GeoGen) parseRelationFeature(feature osmrepo.RelationFeature) []parseItem {
+	if feature.Area != nil {
+		return pointsOnly(f.parseArea(feature.Area))
 	}
-
-	if tags.Find("junction") == "roundabout" {
-		return cachemodel.GraphOnewayForward
-	}
-	return cachemodel.GraphOnewayBoth
-}
-
-// parseRelation applies the generator's relation precedence to a classified
-// relation: a fillable area wins over an addressable building. Zones are
-// consumed by fillRelCache and produce no points here; name translations are a
-// separate stream and never reach this pass.
-//
-// The old generator also handled type=building relations with route=road and a
-// national network as road sources. That path never fired on real data (OSM
-// route relations are not tagged type=building) and is gone with the raw
-// streams.
-func (f *GeoGen) parseRelation(rel osmrepo.Relation) []parseItem {
-	obj := rel.Object
-
-	if rel.Kinds.Has(osmrepo.RelationArea) {
-		weight := uint8(weightAreaProtected)
-		switch obj.Tags.Find("landuse") {
-		case "quarry", "industrial":
-			weight = weightAreaIndustrial
-		}
-		return pointsOnly(f.parseRelationArea(obj, weight))
-	}
-	if rel.Kinds.Has(osmrepo.RelationBuilding) {
-		return pointsOnly(f.parseRelationBuilding(obj))
+	if feature.Building != nil {
+		return pointsOnly(f.parseRelationBuilding(feature.Building))
 	}
 
 	return nil
@@ -314,56 +287,47 @@ func pointsOnly(points []geoPoint) []parseItem {
 	return []parseItem{{Points: points}}
 }
 
-func (f *GeoGen) parseRelationBuilding(rel *osm.Relation) []geoPoint {
-	points := []geoPoint{}
+func (f *GeoGen) parseRelationBuilding(building *osmrepo.Building) []geoPoint {
+	if len(building.Polygon) == 0 {
+		return []geoPoint{}
+	}
 
-	if rel.Tags.Find("type") == "multipolygon" {
-		mpoly, err := f.repo.RelationPolygon(rel)
-		if err != nil {
-			slog.Error("Error building polygon", "error", err.Error())
-			return points
-		}
-		if mpoly == nil && len(mpoly) == 0 {
-			slog.Error("Empty polygon", "name", rel.Tags.Find("name"))
-			return points
-		}
+	points := make([]geoPoint, 0, len(building.Polygon))
+	for _, poly := range building.Polygon {
+		p, _ := planar.CentroidArea(poly)
 
-		for _, poly := range mpoly {
-			p, _ := planar.CentroidArea(poly)
-
-			points = append(points, geoPoint{
-				Point:       p,
-				Weight:      weightBuilding,
-				Type:        cachemodel.GeoObjectBuilding,
-				Name:        f.localizedName(rel.Tags),
-				Street:      f.localizedStreetName(rel.Tags),
-				HouseNumber: unique.Make(rel.Tags.Find("addr:housenumber")),
-				City:        f.localizedCityAddr(rel.Tags, p),
-				Region:      f.localizedRegion(p),
-			})
-		}
+		points = append(points, geoPoint{
+			Point:       p,
+			Weight:      weightBuilding,
+			Type:        cachemodel.GeoObjectBuilding,
+			Name:        f.localizedName(building.Name),
+			Street:      f.localizedStreetName(building.Street),
+			HouseNumber: unique.Make(building.HouseNumber),
+			City:        f.localizedCityAddr(building.City, p),
+			Region:      f.localizedRegion(p),
+		})
 	}
 
 	return points
 }
 
-func (f *GeoGen) parseRelationArea(rel *osm.Relation, weight uint8) []geoPoint {
-	log := f.log.With("type", "relation", "id", rel.ID)
-
-	name := f.localizedName(rel.Tags)
+func (f *GeoGen) parseArea(area *osmrepo.Area) []geoPoint {
+	name := f.localizedName(area.Name)
 	if name == "" {
 		return []geoPoint{}
 	}
-
-	poly, err := f.repo.RelationPolygon(rel)
-	if err != nil {
-		log.Error("Error building polygon", "error", err.Error())
+	if len(area.Polygon) == 0 {
 		return []geoPoint{}
 	}
 
-	points := fillPolygonWithPoints(poly, 0.01/2, int64(rel.ID))
+	weight := uint8(weightAreaProtected)
+	if area.Kind == osmrepo.AreaIndustrial {
+		weight = weightAreaIndustrial
+	}
 
-	city, cityFromTags := f.cityAddrFromTags(rel.Tags)
+	points := fillPolygonWithPoints(area.Polygon, 0.01/2, area.ID)
+
+	city, cityFromTags := f.cityAddrFromTags(area.City)
 
 	out := make([]geoPoint, 0, len(points))
 	for _, p := range points {
@@ -375,7 +339,7 @@ func (f *GeoGen) parseRelationArea(rel *osm.Relation, weight uint8) []geoPoint {
 			Name:        name,
 			Street:      emptyHandle,
 			HouseNumber: emptyHandle,
-			City:        f.cityAt(city, cityFromTags, rel.Tags, p),
+			City:        f.cityAt(city, cityFromTags, area.City, p),
 			Region:      f.localizedRegion(p),
 		})
 	}

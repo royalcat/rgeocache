@@ -1,4 +1,4 @@
-// Package pbf adapts the osmpbfdb reader to osmrepo.Repository.
+// Package pbf adapts the osmpbfdb reader to osmrepo.RawRepository.
 package pbf
 
 import (
@@ -14,7 +14,7 @@ import (
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
-// Repository is an osmrepo.Repository backed by an osmpbfdb database.
+// Repository is an osmrepo.RawRepository backed by an osmpbfdb database.
 type Repository struct {
 	db     osmpbfdb.OsmDB
 	locale string
@@ -29,7 +29,7 @@ func WithLocale(locale string) Option {
 	return func(r *Repository) { r.locale = locale }
 }
 
-// New wraps db as an osmrepo.Repository.
+// New wraps db as an osmrepo.RawRepository.
 func New(db osmpbfdb.OsmDB, opts ...Option) *Repository {
 	r := &Repository{db: db}
 	for _, opt := range opts {
@@ -38,7 +38,7 @@ func New(db osmpbfdb.OsmDB, opts ...Option) *Repository {
 	return r
 }
 
-var _ osmrepo.Repository = (*Repository)(nil)
+var _ osmrepo.RawRepository = (*Repository)(nil)
 
 // IterAddressNodes yields the address nodes of the database, in node id order.
 func (r *Repository) IterAddressNodes() iter.Seq2[*osm.Node, error] {
@@ -163,7 +163,7 @@ func (r *Repository) IterZones() iter.Seq2[osmrepo.Zone, error] {
 			if !yield(osmrepo.Zone{
 				ID:      int64(rel.ID),
 				Kind:    kind,
-				Tags:    rel.Tags,
+				Names:   osmrepo.LocalizedNamesFromTags(rel.Tags, "name", r.locale),
 				Polygon: poly,
 			}, nil) {
 				return

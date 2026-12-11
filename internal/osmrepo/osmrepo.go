@@ -1,12 +1,14 @@
 // Package osmrepo defines the classified OSM repository the generator reads.
 // The PBF implementation lives in osmrepo/pbf; other sources (prepared exports,
-// Postpass, ...) can implement the same interface.
+// Postpass, ...) can implement the same raw interface and share the Projector
+// that turns raw OSM objects into the generator's domain records.
 //
-// Repository is a semantic stream: every source applies the same classification
-// rules (ClassifyWay, ClassifyRelation) and yields only the objects the
-// generator consumes, tagged with their kind. This keeps the generator free of
-// source-specific filters and optional capability checks: relation geometry,
-// node coordinates and the name-translation stream are required operations.
+// RawRepository is the source-native stream: every source applies the same
+// classification rules (ClassifyWay, ClassifyRelation, ClassifyZone) and yields
+// only the objects the generator consumes, tagged with their kind. Repository is
+// the projected stream the generator consumes: typed address points, roads,
+// buildings and areas with their names already split into official and
+// localized forms. Projector adapts one to the other.
 package osmrepo
 
 import (
@@ -21,8 +23,54 @@ import (
 // ErrNotFound reports that an object is not present in the repository.
 var ErrNotFound = errors.New("osm object not found")
 
-// Repository is the classified OSM stream consumed by the generator.
+// Repository is the projected OSM stream consumed by the generator.
 type Repository interface {
+	// IterAddressPoints yields addressable address nodes, in source order.
+	IterAddressPoints() iter.Seq2[AddressPoint, error]
+	// IterWayFeatures yields the classified ways the generator consumes, in
+	// source order. Each feature is a road or a way building.
+	IterWayFeatures() iter.Seq2[WayFeature, error]
+	// IterRelationFeatures yields the classified geometry relations, in source
+	// order. Each feature is a relation building, an area, or both; a zone-only
+	// relation carries neither pointer. Name translations are a separate stream
+	// in IterTranslations.
+	IterRelationFeatures() iter.Seq2[RelationFeature, error]
+	// IterZones yields the boundary and place zones the border trees and the
+	// zone output consume, in source order, with their assembled polygons.
+	IterZones() iter.Seq2[Zone, error]
+	// IterTranslations yields the name translations carried by associatedStreet
+	// and route relations, in source order. It is a required operation; a
+	// repository with no locale configured returns an empty stream.
+	IterTranslations() iter.Seq2[NameTranslation, error]
+
+	// Counts reports approximate stream sizes. They are used for progress
+	// output and may be overestimates or zero.
+	Counts() Counts
+	// PlanTiles splits the repository's configured area into independently
+	// generatable tiles; see TilePlanner.
+	PlanTiles(TileOptions) ([]Tile, error)
+	// Metadata describes the data the repository serves.
+	Metadata() Metadata
+	// Stats reports the counters of the node coordinate cache, if any.
+	Stats() CoordCacheStats
+	Close() error
+}
+
+// NodeResolver resolves locations for the way nodes a projected stream leaves
+// unresolved. It is transitional: the raw adapter forwards it to the raw
+// repository, and native projected sources will eventually carry every
+// coordinate themselves.
+type NodeResolver interface {
+	// NodeCoords resolves the locations of ids into dst. dst must have room
+	// for every id. A missing node has Found == false and is not an error by
+	// itself.
+	NodeCoords(ids []osm.NodeID, dst []NodeCoord) error
+}
+
+// RawRepository is the source-native classified OSM stream. The PBF, Postpass
+// and Overpass sources implement it directly; Projector turns it into the
+// projected Repository the generator consumes.
+type RawRepository interface {
 	// IterAddressNodes yields nodes that classify as address buildings, in
 	// source order.
 	IterAddressNodes() iter.Seq2[*osm.Node, error]
@@ -143,12 +191,12 @@ const (
 )
 
 // Zone is one classified boundary or place relation with its assembled
-// polygon. Tags preserve name and name:<locale> so the generator can localize
-// the zone exactly as it localizes relation output.
+// polygon. Names carries the source's name and name:<locale> tags so the
+// generator can localize the zone exactly as it localizes relation output.
 type Zone struct {
 	ID      int64
 	Kind    ZoneKind
-	Tags    osm.Tags
+	Names   LocalizedNames
 	Polygon orb.MultiPolygon
 }
 

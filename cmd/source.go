@@ -72,11 +72,11 @@ func sourceOptionsFromCommand(cmd *cli.Command, locale string) sourceOptions {
 	}
 }
 
-// openSourceRepository constructs the repository selected by plan. PBF inputs
-// are memory-mapped read-only and stay open until the returned repository is
-// closed. tracker receives the PBF open stage; it may be nil, as in tile
-// planning, which only reads counts and writes neither spool nor cache.
-func openSourceRepository(plan sourcePlan, cmd *cli.Command, tracker *progress.Tracker) (osmrepo.Repository, error) {
+// openSourceRepository constructs the raw source repository selected by plan.
+// PBF inputs are memory-mapped read-only and stay open until the returned
+// repository is closed. tracker receives the PBF open stage; it may be nil, as
+// in tile planning, which only reads counts and writes neither spool nor cache.
+func openSourceRepository(plan sourcePlan, cmd *cli.Command, tracker *progress.Tracker) (osmrepo.RawRepository, error) {
 	log := slog.Default()
 	switch {
 	case plan.Postpass != nil:
@@ -139,18 +139,18 @@ func openSourceRepository(plan sourcePlan, cmd *cli.Command, tracker *progress.T
 	}
 	openStage.Done()
 
-	return &mappedRepository{Repository: pbf.New(osmdb, pbf.WithLocale(plan.Locale)), files: files}, nil
+	return &mappedRepository{RawRepository: pbf.New(osmdb, pbf.WithLocale(plan.Locale)), files: files}, nil
 }
 
 // mappedRepository closes the mmap files behind a PBF repository.
 type mappedRepository struct {
-	osmrepo.Repository
+	osmrepo.RawRepository
 	files []io.Closer
 }
 
 // Close closes the database first: it may still read through the mappings.
 func (r *mappedRepository) Close() error {
-	err := r.Repository.Close()
+	err := r.RawRepository.Close()
 	for _, f := range r.files {
 		if cerr := f.Close(); cerr != nil && err == nil {
 			err = cerr

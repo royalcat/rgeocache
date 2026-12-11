@@ -1,4 +1,4 @@
-// Package postpass implements osmrepo.Repository on top of a Postpass
+// Package postpass implements osmrepo.RawRepository on top of a Postpass
 // (https://postpass.geofabrik.de) SQL endpoint.
 //
 // IterAddressNodes reads postpass_point. IterWays merges postpass_line and
@@ -98,7 +98,7 @@ type Config struct {
 	Logger *slog.Logger
 }
 
-// Repository is an osmrepo.Repository backed by a Postpass SQL endpoint.
+// Repository is an osmrepo.RawRepository backed by a Postpass SQL endpoint.
 type Repository struct {
 	url        string
 	bbox       orb.Bound
@@ -133,7 +133,7 @@ type Repository struct {
 	polys   map[int64]orb.MultiPolygon
 }
 
-var _ osmrepo.Repository = (*Repository)(nil)
+var _ osmrepo.RawRepository = (*Repository)(nil)
 
 // response is the Postpass answer envelope returned with options[geojson]=false.
 type response struct {
@@ -224,7 +224,7 @@ func validateBBox(b orb.Bound) error {
 	return nil
 }
 
-// NodeCoords implements osmrepo.Repository. Postpass ways carry their node
+// NodeCoords implements osmrepo.RawRepository. Postpass ways carry their node
 // coordinates, so the generator never needs a separate lookup; every id is
 // reported as missing.
 func (r *Repository) NodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) error {
@@ -243,7 +243,7 @@ func (r *Repository) Close() error {
 	return nil
 }
 
-// Metadata implements osmrepo.Repository. The timestamp is the first
+// Metadata implements osmrepo.RawRepository. The timestamp is the first
 // replication timestamp seen, parsed as RFC3339 when possible.
 func (r *Repository) Metadata() osmrepo.Metadata {
 	r.mu.Lock()

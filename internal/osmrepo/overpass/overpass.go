@@ -1,4 +1,4 @@
-// Package overpass implements osmrepo.Repository on top of an Overpass API
+// Package overpass implements osmrepo.RawRepository on top of an Overpass API
 // interpreter endpoint.
 //
 // IterAddressNodes reads addressable nodes and IterWays reads the cached road
@@ -154,7 +154,7 @@ type Config struct {
 	Logger *slog.Logger
 }
 
-// Repository is an osmrepo.Repository backed by an Overpass endpoint. It is
+// Repository is an osmrepo.RawRepository backed by an Overpass endpoint. It is
 // safe for concurrent use: the generator reads address nodes and ways at the
 // same time.
 type Repository struct {
@@ -212,7 +212,7 @@ type Repository struct {
 	polys   map[int64]orb.MultiPolygon
 }
 
-var _ osmrepo.Repository = (*Repository)(nil)
+var _ osmrepo.RawRepository = (*Repository)(nil)
 
 // response is the Overpass JSON envelope. Elements stay raw so each one is
 // decoded according to its type.
@@ -330,7 +330,7 @@ func validateBBox(b orb.Bound) error {
 // Stats reports no coordinate cache: Overpass ways carry their coordinates.
 func (r *Repository) Stats() osmrepo.CoordCacheStats { return osmrepo.CoordCacheStats{} }
 
-// NodeCoords implements osmrepo.Repository. Overpass ways carry their node
+// NodeCoords implements osmrepo.RawRepository. Overpass ways carry their node
 // coordinates, so the generator never needs a separate lookup; every id is
 // reported as missing.
 func (r *Repository) NodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) error {
@@ -340,7 +340,7 @@ func (r *Repository) NodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) error
 	return nil
 }
 
-// Metadata implements osmrepo.Repository. The date is parsed from the first
+// Metadata implements osmrepo.RawRepository. The date is parsed from the first
 // osm3s.timestamp_osm_base seen, when it is RFC3339. An unparseable timestamp
 // still pins the run but leaves DateCreated zero.
 func (r *Repository) Metadata() osmrepo.Metadata {

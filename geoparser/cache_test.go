@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/paulmach/orb"
-	"github.com/paulmach/osm"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
@@ -70,31 +69,31 @@ func TestFillRelCacheZones(t *testing.T) {
 			{
 				ID:      10,
 				Kind:    osmrepo.ZoneRegion,
-				Tags:    osm.Tags{{Key: "type", Value: "boundary"}, {Key: "name", Value: "Region"}, {Key: "name:ru", Value: "Регион-тег"}},
+				Names:   osmrepo.LocalizedNames{Official: "Region", Localized: "Регион-тег"},
 				Polygon: fullRegion,
 			},
 			{
 				ID:      20,
 				Kind:    osmrepo.ZoneCountry,
-				Tags:    osm.Tags{{Key: "type", Value: "boundary"}, {Key: "name", Value: "Country"}, {Key: "name:ru", Value: "Страна"}},
+				Names:   osmrepo.LocalizedNames{Official: "Country", Localized: "Страна"},
 				Polygon: squareBound(5, 5, 6, 6),
 			},
 			{
 				ID:      30,
 				Kind:    osmrepo.ZonePlace,
-				Tags:    osm.Tags{{Key: "type", Value: "multipolygon"}, {Key: "name", Value: "Place"}},
+				Names:   osmrepo.LocalizedNames{Official: "Place"},
 				Polygon: squareBound(3, 3, 4, 4),
 			},
 			{
 				ID:      40,
 				Kind:    osmrepo.ZoneRegion,
-				Tags:    osm.Tags{{Key: "type", Value: "boundary"}, {Key: "name", Value: "Region Two"}},
+				Names:   osmrepo.LocalizedNames{Official: "Region Two"},
 				Polygon: squareBound(10, 10, 11, 11),
 			},
 			{
 				ID:      50,
 				Kind:    osmrepo.ZonePlace,
-				Tags:    osm.Tags{{Key: "type", Value: "multipolygon"}},
+				Names:   osmrepo.LocalizedNames{},
 				Polygon: squareBound(20, 20, 21, 21),
 			},
 		},
@@ -102,7 +101,7 @@ func TestFillRelCacheZones(t *testing.T) {
 
 	config := ConfigDefault()
 	config.PreferredLocalization = "ru"
-	gen, err := NewGeoGen(source, config)
+	gen, err := NewGeoGen(osmrepo.NewProjector(source, config.PreferredLocalization), config)
 	if err != nil {
 		t.Fatal(err)
 	}

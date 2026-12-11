@@ -30,7 +30,7 @@ func (f *GeoGen) applyTranslation(translation osmrepo.NameTranslation) {
 // stored polygon would change the border index and the geometry a replaying
 // source hands out.
 func (f *GeoGen) cacheZone(zone osmrepo.Zone) {
-	name := zone.Tags.Find(nameKey)
+	name := zone.Names.Official
 	if name == "" {
 		return
 	}
@@ -40,13 +40,15 @@ func (f *GeoGen) cacheZone(zone osmrepo.Zone) {
 		f.log.With("id", zone.ID).With("name", name).Warn("Zero bound place")
 	}
 
-	// Zone tags carry name translations into the localization cache, but only
-	// when the border polygon is usable. Countries never did: their zone
-	// output is the only consumer of their tags.
-	if usable && zone.Kind != osmrepo.ZoneCountry {
-		if translation, ok := osmrepo.LocalizedPair(zone.Tags, f.config.PreferredLocalization); ok {
-			f.applyTranslation(translation)
-		}
+	// Zone names carry tag-localized names into the localization cache, but
+	// only when the border polygon is usable. Countries never did: their zone
+	// output is the only consumer of their names.
+	if usable && zone.Kind != osmrepo.ZoneCountry &&
+		zone.Names.Localized != "" && zone.Names.Localized != zone.Names.Official {
+		f.applyTranslation(osmrepo.NameTranslation{
+			Official:  zone.Names.Official,
+			Localized: zone.Names.Localized,
+		})
 	}
 
 	switch zone.Kind {
@@ -66,7 +68,7 @@ func (f *GeoGen) cacheZone(zone osmrepo.Zone) {
 
 // appendOutputZone localizes a zone and appends its simplified polygon to dst.
 func (f *GeoGen) appendOutputZone(dst *[]geomodel.Zone, zone osmrepo.Zone) {
-	name := f.localizedName(zone.Tags)
+	name := f.localizedName(zone.Names)
 	if name == "" {
 		return
 	}

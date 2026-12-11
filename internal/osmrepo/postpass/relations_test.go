@@ -851,9 +851,12 @@ func TestIterZones(t *testing.T) {
 	rows := []string{
 		// Postpass strips the type tag: the zone decoder restores it before
 		// ClassifyZone runs.
-		geometryRelationRow(t, 10, map[string]string{"admin_level": "2", "name": "Country"}, countryPoly),
+		geometryRelationRow(t, 10, map[string]string{
+			"admin_level": "2", "name": "Country", "name:ru": "Страна",
+		}, countryPoly),
 		geometryRelationRow(t, 20, map[string]string{
-			"type": "boundary", "boundary": "administrative", "admin_level": "4", "name": "Region",
+			"type": "boundary", "boundary": "administrative", "admin_level": "4",
+			"name": "Region", "name:ru": "Регион",
 		}, regionPoly),
 		geometryRelationRow(t, 30, map[string]string{"type": "multipolygon", "place": "city", "name": "City"}, placePoly),
 		// An area row can appear in the table but does not classify as a zone.
@@ -881,7 +884,7 @@ func TestIterZones(t *testing.T) {
 		return rows
 	})
 
-	repo, logs := newRelationRepository(t, srv.URL, nil)
+	repo, logs := newRelationRepository(t, srv.URL, func(c *Config) { c.Locale = "ru" })
 	zones := collectZones(t, repo)
 	if got, want := zoneIDs(zones), []int64{10, 20, 30, 70}; !slices.Equal(got, want) {
 		t.Fatalf("zone ids = %v, want %v", got, want)
@@ -901,16 +904,22 @@ func TestIterZones(t *testing.T) {
 		if !zone.Polygon.Equal(wantPolys[i]) {
 			t.Errorf("zone %d polygon = %v, want %v", zone.ID, zone.Polygon, wantPolys[i])
 		}
-		if !zone.Tags.HasTag("type") {
-			t.Errorf("zone %d has no restored type tag", zone.ID)
+		if zone.Names.Official == "" {
+			t.Errorf("zone %d has no official name", zone.ID)
 		}
 	}
 
-	if got := zones[0].Tags.Find("name"); got != "Country" {
+	if got := zones[0].Names.Official; got != "Country" {
 		t.Errorf("zone 10 name = %q, want Country", got)
 	}
-	if got := zones[1].Tags.Find("boundary"); got != "administrative" {
-		t.Errorf("zone 20 boundary = %q, want administrative", got)
+	if got := zones[0].Names.Localized; got != "Страна" {
+		t.Errorf("zone 10 localized name = %q, want Страна", got)
+	}
+	if got := zones[1].Names.Official; got != "Region" {
+		t.Errorf("zone 20 name = %q, want Region", got)
+	}
+	if got := zones[1].Names.Localized; got != "Регион" {
+		t.Errorf("zone 20 localized name = %q, want Регион", got)
 	}
 
 	// Zones carry their own polygon; RelationPolygon stays for the

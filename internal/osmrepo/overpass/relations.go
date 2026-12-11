@@ -20,7 +20,7 @@ import (
 // escape the key is rejected in New.
 var localePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
-// IterRelations implements osmrepo.Repository. It yields the classified
+// IterRelations implements osmrepo.RawRepository. It yields the classified
 // building and area relations the generator consumes, ascending by relation id
 // and at most once per id. Zones have their own stream in IterZones and are not
 // returned here unless the same relation also classifies as a building or an
@@ -47,7 +47,7 @@ func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
 	}
 }
 
-// IterTranslations implements osmrepo.Repository. It yields the name
+// IterTranslations implements osmrepo.RawRepository. It yields the name
 // translations carried by associatedStreet and route relations, ascending by
 // relation id. An empty Config.Locale yields an empty stream without issuing
 // the global translation query. The scan is cached and replayed like the
@@ -68,7 +68,7 @@ func (r *Repository) IterTranslations() iter.Seq2[osmrepo.NameTranslation, error
 	}
 }
 
-// IterZones implements osmrepo.Repository. It yields the admin and place zones
+// IterZones implements osmrepo.RawRepository. It yields the admin and place zones
 // discovered around the bbox, ascending by relation id and at most once per id,
 // with their assembled polygons. Zone discovery is separate from the bbox
 // geometry query because a zone that contains the bbox may have no member way
@@ -103,7 +103,7 @@ func (r *Repository) zoneScan() ([]osmrepo.Zone, error) {
 	return r.zoneList, r.zoneErr
 }
 
-// RelationPolygon implements osmrepo.Repository. It returns the geometry
+// RelationPolygon implements osmrepo.RawRepository. It returns the geometry
 // assembled for a relation by the relation scan. Translation relations, zone
 // relations (which carry their polygon in Zone.Polygon) and unknown ids report
 // osmrepo.ErrNotFound.
@@ -240,7 +240,7 @@ func (r *Repository) loadZones(ctx context.Context) ([]osmrepo.Zone, error) {
 		zones = append(zones, osmrepo.Zone{
 			ID:      int64(rel.ID),
 			Kind:    kind,
-			Tags:    rel.Tags,
+			Names:   osmrepo.LocalizedNamesFromTags(rel.Tags, "name", r.locale),
 			Polygon: poly,
 		})
 	}

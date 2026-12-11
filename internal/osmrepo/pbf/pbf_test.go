@@ -177,3 +177,64 @@ func TestPlanTilesValidatesOptions(t *testing.T) {
 		t.Fatal("PlanTiles without MaxElements succeeded, want an error")
 	}
 }
+
+// zoneDB is a relationDB that also serves relation member ways.
+type zoneDB struct {
+	relationDB
+	ways map[osm.WayID]*osm.Way
+}
+
+func (d *zoneDB) GetWay(id osm.WayID) (*osm.Way, error) {
+	way, ok := d.ways[id]
+	if !ok {
+		return nil, osmrepo.ErrNotFound
+	}
+	return way, nil
+}
+
+func TestIterZonesNames(t *testing.T) {
+	db := &zoneDB{
+		relationDB: relationDB{relations: []*osm.Relation{
+			relation(1,
+				"type", "boundary",
+				"boundary", "administrative",
+				"admin_level", "4",
+				"name", "Region",
+				"name:ru", "Регион",
+				"name:en", "Region EN",
+			),
+		}},
+		ways: map[osm.WayID]*osm.Way{
+			10: {ID: 10, Nodes: osm.WayNodes{
+				{ID: 1, Lon: 10, Lat: 10},
+				{ID: 2, Lon: 11, Lat: 10},
+				{ID: 3, Lon: 11, Lat: 11},
+				{ID: 1, Lon: 10, Lat: 10},
+			}},
+		},
+	}
+	db.relations[0].Members = osm.Members{{Type: osm.TypeWay, Ref: 10, Role: "outer"}}
+
+	repo := New(db, WithLocale("ru"))
+
+	zones := 0
+	for zone, err := range repo.IterZones() {
+		if err != nil {
+			t.Fatalf("IterZones: %v", err)
+		}
+		zones++
+		if zone.ID != 1 || zone.Kind != osmrepo.ZoneRegion {
+			t.Errorf("zone = %+v, want region 1", zone)
+		}
+		want := osmrepo.LocalizedNames{Official: "Region", Localized: "Регион"}
+		if zone.Names != want {
+			t.Errorf("names = %+v, want %+v", zone.Names, want)
+		}
+		if len(zone.Polygon) != 1 {
+			t.Errorf("polygon = %v, want one polygon", zone.Polygon)
+		}
+	}
+	if zones != 1 {
+		t.Fatalf("got %d zones, want 1", zones)
+	}
+}

@@ -4,7 +4,6 @@ import (
 	"iter"
 	"sync"
 
-	"github.com/paulmach/osm"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 	"github.com/royalcat/rgeocache/internal/progress"
 	"github.com/sourcegraph/conc/pool"
@@ -65,23 +64,24 @@ func emitter(ch chan<- parseItem) func([]parseItem) {
 	}
 }
 
-// objectStreamItem is one item of the merged address-node and way stream.
+// objectStreamItem is one item of the merged address-point and way stream.
 type objectStreamItem struct {
-	node  *osm.Node
-	way   osmrepo.Way
-	isWay bool
+	address osmrepo.AddressPoint
+	way     osmrepo.WayFeature
+	isWay   bool
 }
 
-// parseDatabase reads address nodes and ways together, then the relations,
+// parseDatabase reads address points and ways together, then the relations,
 // and feeds the two collectors:
 //
 //   - wayItems receives the ways, then the relations, each in input order;
-//   - nodeItems receives the address nodes in input order.
+//   - nodeItems receives the address points in input order.
 //
-// The streams are separate because nodes and ways are read concurrently (see
-// below): their interleaving is not deterministic, so they must not share an
-// output order. The nodes are appended after everything else (see
-// ParseOSMData); they never take part in the road graph, so that is safe.
+// The streams are separate because address nodes and ways are read
+// concurrently (see below): their interleaving is not deterministic, so they
+// must not share an output order. The address points are appended after
+// everything else (see ParseOSMData); they never take part in the road graph,
+// so that is safe.
 func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem, parse *progress.Stage) error {
 	window := f.sequencerWindow()
 
@@ -91,11 +91,11 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem, parse *prog
 
 	counts := f.repo.Counts()
 
-	// Address nodes and ways have to be read together: while the node iterator
-	// keeps the OSM window cache warm, way-node lookups hit it. Reading nodes
-	// first and ways afterwards turns every way-node lookup into a block decode
-	// (measured ~14x slower on the post-CIS input).
-	stream := mergeNodeWayStreams(f.repo.IterAddressNodes(), f.repo.IterWays())
+	// Address points and ways have to be read together: while the address
+	// iterator keeps the OSM window cache warm, way-node lookups hit it. Reading
+	// nodes first and ways afterwards turns every way-node lookup into a block
+	// decode (measured ~14x slower on the post-CIS input).
+	stream := mergeAddressWayStreams(f.repo.IterAddressPoints(), f.repo.IterWayFeatures())
 
 	nodesAndWays := parse.Group("nodes and ways")
 	nodes := nodesAndWays.Counter("nodes", counts.AddressNodes, progress.Count)
@@ -120,30 +120,25 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem, parse *prog
 		if item.isWay {
 			ways.Add(1)
 			f.seenWays.Add(1)
-			if item.way.Object == nil {
+			if item.way.Road == nil && item.way.Building == nil {
 				continue
 			}
-			if !f.parsedWays.Add(int64(item.way.Object.ID)) {
+			if !f.parsedWays.Add(item.way.ID) {
 				f.parsedWaysDupes.Add(1)
 				continue
 			}
 			claimSeq++
 			claim := claimSeq
-			waySeq.submit(workers, func() []parseItem { return itemsOf(f.parseWay(item.way, claim)) })
+			way := item.way
+			waySeq.submit(workers, func() []parseItem { return itemsOf(f.parseWayFeature(way, claim)) })
 			continue
 		}
 
 		nodes.Add(1)
 		f.seenNodes.Add(1)
-		if item.node == nil || !osmrepo.IsAddressBuilding(item.node.Tags) {
-			continue
-		}
+		address := item.address
 		nodeSeq.submit(workers, func() []parseItem {
-			point, ok := f.parseNode(item.node)
-			if !ok {
-				return nil
-			}
-			return []parseItem{{Points: []geoPoint{point}}}
+			return []parseItem{{Points: []geoPoint{f.parseAddressPoint(address)}}}
 		})
 	}
 
@@ -162,28 +157,25 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem, parse *prog
 	workers = pool.New().WithMaxGoroutines(f.config.Threads)
 	relations := parse.Counter("relations", relationCount(counts), progress.Count)
 	defer relations.Done()
-	for rel, err := range iterWithProgress(f.repo.IterRelations(), relations) {
+	for feature, err := range iterWithProgress(f.repo.IterRelationFeatures(), relations) {
 		if err != nil {
 			parseErr = err
 			break
 		}
 		f.seenRelations.Add(1)
-		if rel.Object == nil {
-			continue
-		}
-		if !f.parsedRelations.Add(int64(rel.Object.ID)) {
+		if !f.parsedRelations.Add(feature.ID) {
 			f.parsedRelationsDupes.Add(1)
 			continue
 		}
 		// Zones are consumed by fillRelCache; the relation pass only produces
 		// points for areas and buildings. Name translations are a separate
 		// stream and never reach this pass. Area wins over building in
-		// parseRelation.
-		if !rel.Kinds.Has(osmrepo.RelationArea) &&
-			!rel.Kinds.Has(osmrepo.RelationBuilding) {
+		// parseRelationFeature.
+		if feature.Area == nil && feature.Building == nil {
 			continue
 		}
-		relSeq.submit(workers, func() []parseItem { return f.parseRelation(rel) })
+		rel := feature
+		relSeq.submit(workers, func() []parseItem { return f.parseRelationFeature(rel) })
 	}
 
 	workers.Wait()
@@ -210,16 +202,16 @@ func (f *GeoGen) parseDatabase(wayItems, nodeItems chan<- parseItem, parse *prog
 // relationCount is the total number of classified geometry relations a
 // repository may yield to the parse pass; a relation with several kinds is
 // counted once per kind, so this is an overestimate used for progress output.
-// Translation relations are absent from IterRelations and are counted by the
-// fill-cache stage instead.
+// Translation relations are absent from IterRelationFeatures and are counted by
+// the fill-cache stage instead.
 func relationCount(counts osmrepo.Counts) int64 {
 	return counts.ZoneRelations + counts.BuildingRelations + counts.AreaRelations
 }
 
-// mergeNodeWayStreams reads address nodes and ways concurrently and yields
-// whichever object arrives first. The interleaving is not deterministic, which
-// is fine: nodes and ways are dispatched to separate ordered sequencers.
-func mergeNodeWayStreams(nodes iter.Seq2[*osm.Node, error], ways iter.Seq2[osmrepo.Way, error]) iter.Seq2[objectStreamItem, error] {
+// mergeAddressWayStreams reads address points and way features concurrently and
+// yields whichever object arrives first. The interleaving is not deterministic,
+// which is fine: they are dispatched to separate ordered sequencers.
+func mergeAddressWayStreams(addresses iter.Seq2[osmrepo.AddressPoint, error], ways iter.Seq2[osmrepo.WayFeature, error]) iter.Seq2[objectStreamItem, error] {
 	type elem struct {
 		item objectStreamItem
 		err  error
@@ -230,8 +222,8 @@ func mergeNodeWayStreams(nodes iter.Seq2[*osm.Node, error], ways iter.Seq2[osmre
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		for node, err := range nodes {
-			out <- elem{item: objectStreamItem{node: node}, err: err}
+		for address, err := range addresses {
+			out <- elem{item: objectStreamItem{address: address}, err: err}
 		}
 	}()
 	go func() {

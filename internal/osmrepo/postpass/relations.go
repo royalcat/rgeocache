@@ -131,7 +131,7 @@ func (r *Repository) resetRelationPolygons() {
 	r.polysMu.Unlock()
 }
 
-// RelationPolygon implements osmrepo.Repository. It returns the geometry
+// RelationPolygon implements osmrepo.RawRepository. It returns the geometry
 // stored for a relation by IterRelations, so the generator does not have to
 // assemble the polygon from member ways. Translation relations and unknown ids
 // report osmrepo.ErrNotFound.
@@ -413,7 +413,7 @@ func (r *Repository) decodeZoneGeometry(raw json.RawMessage) (*osmrepo.Zone, int
 	return &osmrepo.Zone{
 		ID:      row.ID,
 		Kind:    kind,
-		Tags:    tags,
+		Names:   osmrepo.LocalizedNamesFromTags(tags, "name", r.locale),
 		Polygon: poly,
 	}, row.ID, nil
 }

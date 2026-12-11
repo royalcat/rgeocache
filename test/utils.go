@@ -8,6 +8,7 @@ import (
 
 	"github.com/royalcat/osmpbfdb"
 	"github.com/royalcat/rgeocache/geoparser"
+	"github.com/royalcat/rgeocache/internal/osmrepo"
 	"github.com/royalcat/rgeocache/internal/osmrepo/pbf"
 	"golang.org/x/exp/mmap"
 )
@@ -73,7 +74,8 @@ func GeneratePoints(input, output, tempDir string) error {
 	}
 	defer outputFile.Close()
 
-	gg, err := geoparser.NewGeoGen(pbf.New(osmdb), geoparser.ConfigDefault())
+	config := geoparser.ConfigDefault()
+	gg, err := geoparser.NewGeoGen(osmrepo.NewProjector(pbf.New(osmdb), config.PreferredLocalization), config)
 	if err != nil {
 		return err
 	}

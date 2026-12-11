@@ -11,7 +11,7 @@ import (
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
-// Counts implements osmrepo.Repository. It answers one SQL statement holding a
+// Counts implements osmrepo.RawRepository. It answers one SQL statement holding a
 // filtered count(*) subquery per classified stream, so the endpoint runs one
 // aggregate over the configured bbox. The result is cached, including a failure:
 // a failed count is logged once and reported as zero, because counts feed
@@ -50,7 +50,7 @@ func (r *Repository) cachedCounts() (osmrepo.Counts, error) {
 	return r.counts, r.countsErr
 }
 
-// PlanTiles implements osmrepo.Repository. It splits Config.BBox into tiles
+// PlanTiles implements osmrepo.RawRepository. It splits Config.BBox into tiles
 // whose approximate workload (osmrepo.Counts.Work) fits TileOptions.
 //
 // Every candidate tile is measured with a count query for that bbox. The root
