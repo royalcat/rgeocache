@@ -96,7 +96,7 @@ func wayElement(id int64, nodes, geometry, tags string) string {
 func collectNodes(t *testing.T, repo *Repository) ([]*osm.Node, error) {
 	t.Helper()
 	var nodes []*osm.Node
-	for node, err := range repo.IterAddressNodes() {
+	for node, err := range repo.iterAddressNodes() {
 		if err != nil {
 			return nodes, err
 		}
@@ -105,10 +105,10 @@ func collectNodes(t *testing.T, repo *Repository) ([]*osm.Node, error) {
 	return nodes, nil
 }
 
-func collectWays(t *testing.T, repo *Repository) ([]osmrepo.Way, error) {
+func collectWays(t *testing.T, repo *Repository) ([]classifiedWay, error) {
 	t.Helper()
-	var ways []osmrepo.Way
-	for way, err := range repo.IterWays() {
+	var ways []classifiedWay
+	for way, err := range repo.iterWays() {
 		if err != nil {
 			return ways, err
 		}
@@ -143,7 +143,7 @@ func TestAddressNodesRequestAndDecoding(t *testing.T) {
 
 	nodes, err := collectNodes(t, repo)
 	if err != nil {
-		t.Fatalf("IterAddressNodes: %v", err)
+		t.Fatalf("iterAddressNodes: %v", err)
 	}
 	if len(nodes) != 1 {
 		t.Fatalf("got %d nodes, want 1", len(nodes))
@@ -206,7 +206,7 @@ func TestQueryPrefixOptions(t *testing.T) {
 		c.MaxSize = 1048576
 	})
 	if _, err := collectNodes(t, repo); err != nil {
-		t.Fatalf("IterAddressNodes: %v", err)
+		t.Fatalf("iterAddressNodes: %v", err)
 	}
 
 	mu.Lock()
@@ -260,7 +260,7 @@ func TestWaysRequestAndDecoding(t *testing.T) {
 
 	ways, err := collectWays(t, repo)
 	if err != nil {
-		t.Fatalf("IterWays: %v", err)
+		t.Fatalf("iterWays: %v", err)
 	}
 	if len(ways) != 4 {
 		t.Fatalf("got %d ways, want 4", len(ways))
@@ -355,7 +355,7 @@ func TestWayGeometryMismatch(t *testing.T) {
 
 	ways, err := collectWays(t, repo)
 	if err != nil {
-		t.Fatalf("IterWays: %v", err)
+		t.Fatalf("iterWays: %v", err)
 	}
 	if len(ways) != 2 {
 		t.Fatalf("got %d ways, want 2 (the road is skipped)", len(ways))
@@ -410,7 +410,7 @@ func TestWayShortOrMissingGeometry(t *testing.T) {
 
 	ways, err := collectWays(t, repo)
 	if err != nil {
-		t.Fatalf("IterWays: %v", err)
+		t.Fatalf("iterWays: %v", err)
 	}
 	if len(ways) != 0 {
 		t.Fatalf("got %d ways, want none", len(ways))
@@ -507,7 +507,7 @@ func TestRetryOnServerError(t *testing.T) {
 
 	nodes, err := collectNodes(t, repo)
 	if err != nil {
-		t.Fatalf("IterAddressNodes: %v", err)
+		t.Fatalf("iterAddressNodes: %v", err)
 	}
 	if len(nodes) != 1 {
 		t.Errorf("got %d nodes, want 1", len(nodes))
@@ -548,7 +548,7 @@ func TestRetryOnTooManyRequests(t *testing.T) {
 
 	nodes, err := collectNodes(t, repo)
 	if err != nil {
-		t.Fatalf("IterAddressNodes: %v", err)
+		t.Fatalf("iterAddressNodes: %v", err)
 	}
 	if len(nodes) != 1 {
 		t.Errorf("got %d nodes, want 1", len(nodes))
@@ -647,7 +647,7 @@ func TestTimestampChangeBetweenStreams(t *testing.T) {
 	repo := newTestRepository(t, srv.URL, nil)
 
 	if _, err := collectNodes(t, repo); err != nil {
-		t.Fatalf("IterAddressNodes: %v", err)
+		t.Fatalf("iterAddressNodes: %v", err)
 	}
 	ways, err := collectWays(t, repo)
 	if err == nil {
@@ -677,7 +677,7 @@ func TestMetadata(t *testing.T) {
 		t.Errorf("metadata before any response = %+v, want overpass with a zero date", md)
 	}
 	if _, err := collectNodes(t, repo); err != nil {
-		t.Fatalf("IterAddressNodes: %v", err)
+		t.Fatalf("iterAddressNodes: %v", err)
 	}
 
 	md := repo.Metadata()
@@ -710,11 +710,11 @@ func TestUnparseableTimestampIsPinnedRaw(t *testing.T) {
 	repo := newTestRepository(t, srv.URL, nil)
 
 	if _, err := collectNodes(t, repo); err != nil {
-		t.Fatalf("IterAddressNodes: %v", err)
+		t.Fatalf("iterAddressNodes: %v", err)
 	}
 	// The identical unparseable raw value must still pin and compare equal.
 	if _, err := collectWays(t, repo); err != nil {
-		t.Fatalf("IterWays: %v", err)
+		t.Fatalf("iterWays: %v", err)
 	}
 	if md := repo.Metadata(); !md.DateCreated.IsZero() {
 		t.Errorf("DateCreated = %v, want zero for an unparseable timestamp", md.DateCreated)
@@ -736,13 +736,13 @@ func TestEmptyTimestampIsIgnored(t *testing.T) {
 	repo := newTestRepository(t, srv.URL, nil)
 
 	if _, err := collectNodes(t, repo); err != nil {
-		t.Fatalf("IterAddressNodes: %v", err)
+		t.Fatalf("iterAddressNodes: %v", err)
 	}
 	if md := repo.Metadata(); !md.DateCreated.IsZero() {
 		t.Errorf("DateCreated = %v, want zero after an empty timestamp", md.DateCreated)
 	}
 	if _, err := collectWays(t, repo); err != nil {
-		t.Fatalf("IterWays: %v", err)
+		t.Fatalf("iterWays: %v", err)
 	}
 	want, err := time.Parse(time.RFC3339, testTimestamp)
 	if err != nil {
@@ -762,24 +762,13 @@ func TestStubs(t *testing.T) {
 
 	repo := newTestRepository(t, srv.URL, nil)
 
-	ids := []osm.NodeID{1, 2, 3}
-	dst := make([]osmrepo.NodeCoord, len(ids))
-	if err := repo.NodeCoords(ids, dst); err != nil {
-		t.Fatalf("NodeCoords: %v", err)
-	}
-	for i, coord := range dst {
-		if coord.Found || coord.Lat != 0 || coord.Lon != 0 {
-			t.Errorf("NodeCoords[%d] = %+v, want a missing coordinate", i, coord)
-		}
-	}
-
 	for _, rel := range []*osm.Relation{nil, {ID: 42}} {
-		poly, err := repo.RelationPolygon(rel)
+		poly, err := repo.relationPolygon(rel)
 		if !errors.Is(err, osmrepo.ErrNotFound) {
-			t.Errorf("RelationPolygon = %v, %v; want ErrNotFound", poly, err)
+			t.Errorf("relationPolygon = %v, %v; want ErrNotFound", poly, err)
 		}
 		if poly != nil {
-			t.Errorf("RelationPolygon = %v, want nil", poly)
+			t.Errorf("relationPolygon = %v, want nil", poly)
 		}
 	}
 

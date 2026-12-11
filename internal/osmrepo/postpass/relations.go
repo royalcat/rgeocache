@@ -127,7 +127,7 @@ func (r *Repository) relationLocalizationSQL(last int64) string {
 }
 
 // resetRelationPolygons drops the polygons recorded by a previous call. It is
-// called at the start of IterRelations, before any worker can consume the new
+// called at the start of iterRelations, before any worker can consume the new
 // call's polygons.
 func (r *Repository) resetRelationPolygons() {
 	r.polysMu.Lock()
@@ -135,11 +135,11 @@ func (r *Repository) resetRelationPolygons() {
 	r.polysMu.Unlock()
 }
 
-// RelationPolygon implements osmrepo.RawRepository. It returns the geometry
-// stored for a relation by IterRelations, so the generator does not have to
-// assemble the polygon from member ways. Translation relations and unknown ids
-// report osmrepo.ErrNotFound.
-func (r *Repository) RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, error) {
+// relationPolygon returns the geometry stored for a relation by iterRelations,
+// so the projected relation feature does not have to assemble the polygon from
+// member ways. Translation relations and unknown ids report
+// osmrepo.ErrNotFound.
+func (r *Repository) relationPolygon(rel *osm.Relation) (orb.MultiPolygon, error) {
 	if rel == nil {
 		return nil, osmrepo.ErrNotFound
 	}
@@ -152,29 +152,35 @@ func (r *Repository) RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, error
 	return poly, nil
 }
 
-// IterRelations yields the classified geometry relations, ordered by relation
+// classifiedRelation is one relation with every geometry role it plays.
+type classifiedRelation struct {
+	Object *osm.Relation
+	Kinds  osmrepo.RelationKinds
+}
+
+// iterRelations yields the classified geometry relations, ordered by relation
 // id. The stream is keyset-paginated by id over postpass_polygon. Zones have
-// their own stream in IterZones and are not returned here unless the same
-// relation also classifies as a building or an area.
+// their own stream and are not returned here unless the same relation also
+// classifies as a building or an area.
 //
 // The geometry of every relation is recorded before the relation is yielded, so
-// RelationPolygon can serve the workers that consume it. The map is reset when
-// IterRelations is called; it is deliberately not cleared when the iterator
+// relationPolygon can serve the projected feature. The map is reset when
+// iterRelations is called; it is deliberately not cleared when the iterator
 // ends, because workers may still resolve relations after the last yield. The
-// generator calls IterRelations twice, but waits for its workers before the
-// second call, so the reset cannot race with them.
+// generator calls the relation-feature stream twice, but waits for its workers
+// before the second call, so the reset cannot race with them.
 //
 // A single relation with malformed tags or unusable geometry is logged and
 // skipped, matching the generator's per-object error handling. HTTP errors and
 // rows that cannot be decoded at all end the iteration and are yielded as the
 // second value.
-func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
+func (r *Repository) iterRelations() iter.Seq2[classifiedRelation, error] {
 	r.resetRelationPolygons()
 
-	return func(yield func(osmrepo.Relation, error) bool) {
+	return func(yield func(classifiedRelation, error) bool) {
 		for rel, err := range r.iterRelationGeometries(context.Background()) {
 			if err != nil {
-				yield(osmrepo.Relation{}, err)
+				yield(classifiedRelation{}, err)
 				return
 			}
 			if rel == nil {
@@ -184,7 +190,7 @@ func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
 			if kinds == 0 {
 				continue
 			}
-			if !yield(osmrepo.Relation{Object: rel, Kinds: kinds}, nil) {
+			if !yield(classifiedRelation{Object: rel, Kinds: kinds}, nil) {
 				return
 			}
 		}

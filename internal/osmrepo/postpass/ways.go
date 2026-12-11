@@ -75,18 +75,24 @@ func (r *Repository) polygonWaysSQL(last int64) string {
 		"LIMIT " + strconv.Itoa(r.pageSize)
 }
 
-// IterWays yields the generator's classified ways inside the configured bbox,
+// classifiedWay is one way with the role the shared classifier assigned.
+type classifiedWay struct {
+	Object *osm.Way
+	Kind   osmrepo.WayKind
+}
+
+// iterWays yields the generator's classified ways inside the configured bbox,
 // ordered by way id. Line and polygon ways live in different tables, so two
 // keyset-paginated id-ordered streams are merged. An id present in both (a
 // building also tagged as a highway) is yielded once, from the line stream.
 //
 // A single malformed way is logged and skipped; HTTP and row-level errors end
 // the iteration and are yielded as the second value.
-func (r *Repository) IterWays() iter.Seq2[osmrepo.Way, error] {
-	return func(yield func(osmrepo.Way, error) bool) {
+func (r *Repository) iterWays() iter.Seq2[classifiedWay, error] {
+	return func(yield func(classifiedWay, error) bool) {
 		for way, err := range r.iterMergedWays() {
 			if err != nil {
-				yield(osmrepo.Way{}, err)
+				yield(classifiedWay{}, err)
 				return
 			}
 			if way == nil {
@@ -96,7 +102,7 @@ func (r *Repository) IterWays() iter.Seq2[osmrepo.Way, error] {
 			if !ok {
 				continue
 			}
-			if !yield(osmrepo.Way{Object: way, Kind: kind}, nil) {
+			if !yield(classifiedWay{Object: way, Kind: kind}, nil) {
 				return
 			}
 		}

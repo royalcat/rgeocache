@@ -5,39 +5,31 @@ import (
 	"testing"
 	"time"
 
-	"github.com/paulmach/orb"
-	"github.com/paulmach/osm"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
-// emptySource is an osmrepo.RawRepository with no objects.
+// emptySource is an osmrepo.Repository with no objects.
 type emptySource struct{}
 
-func (emptySource) IterAddressNodes() iter.Seq2[*osm.Node, error] {
-	return func(yield func(*osm.Node, error) bool) {}
+func (emptySource) IterAddressPoints() iter.Seq2[osmrepo.AddressPoint, error] {
+	return func(func(osmrepo.AddressPoint, error) bool) {}
 }
 
-func (emptySource) IterWays() iter.Seq2[osmrepo.Way, error] {
-	return func(yield func(osmrepo.Way, error) bool) {}
+func (emptySource) IterWayFeatures() iter.Seq2[osmrepo.WayFeature, error] {
+	return func(func(osmrepo.WayFeature, error) bool) {}
 }
 
-func (emptySource) IterRelations() iter.Seq2[osmrepo.Relation, error] {
-	return func(yield func(osmrepo.Relation, error) bool) {}
+func (emptySource) IterRelationFeatures() iter.Seq2[osmrepo.RelationFeature, error] {
+	return func(func(osmrepo.RelationFeature, error) bool) {}
 }
 
 func (emptySource) IterZones() iter.Seq2[osmrepo.Zone, error] {
-	return func(yield func(osmrepo.Zone, error) bool) {}
+	return func(func(osmrepo.Zone, error) bool) {}
 }
 
 func (emptySource) IterTranslations() iter.Seq2[osmrepo.NameTranslation, error] {
-	return func(yield func(osmrepo.NameTranslation, error) bool) {}
+	return func(func(osmrepo.NameTranslation, error) bool) {}
 }
-
-func (emptySource) RelationPolygon(*osm.Relation) (orb.MultiPolygon, error) {
-	return nil, osmrepo.ErrNotFound
-}
-
-func (emptySource) NodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) error { return nil }
 
 func (emptySource) Counts() osmrepo.Counts { return osmrepo.Counts{} }
 func (emptySource) PlanTiles(osmrepo.TileOptions) ([]osmrepo.Tile, error) {
@@ -62,14 +54,14 @@ func TestCacheDateCreated(t *testing.T) {
 	sourceDate := time.Date(2026, 6, 7, 8, 9, 10, 0, time.UTC)
 
 	t.Run("configured wins", func(t *testing.T) {
-		got := cacheDateCreated(configured, osmrepo.NewProjector(datedSource{date: sourceDate}, ""))
+		got := cacheDateCreated(configured, datedSource{date: sourceDate})
 		if !got.Equal(configured) {
 			t.Fatalf("date = %v, want %v", got, configured)
 		}
 	})
 
 	t.Run("source date", func(t *testing.T) {
-		got := cacheDateCreated(time.Time{}, osmrepo.NewProjector(datedSource{date: sourceDate}, ""))
+		got := cacheDateCreated(time.Time{}, datedSource{date: sourceDate})
 		if !got.Equal(sourceDate) {
 			t.Fatalf("date = %v, want %v", got, sourceDate)
 		}
@@ -77,7 +69,7 @@ func TestCacheDateCreated(t *testing.T) {
 
 	t.Run("zero source date falls back to now", func(t *testing.T) {
 		before := time.Now()
-		got := cacheDateCreated(time.Time{}, osmrepo.NewProjector(datedSource{}, ""))
+		got := cacheDateCreated(time.Time{}, datedSource{})
 		after := time.Now()
 		if got.Before(before) || got.After(after) {
 			t.Fatalf("date = %v, want between %v and %v", got, before, after)
@@ -86,7 +78,7 @@ func TestCacheDateCreated(t *testing.T) {
 
 	t.Run("empty repository metadata falls back to now", func(t *testing.T) {
 		before := time.Now()
-		got := cacheDateCreated(time.Time{}, osmrepo.NewProjector(emptySource{}, ""))
+		got := cacheDateCreated(time.Time{}, emptySource{})
 		after := time.Now()
 		if got.Before(before) || got.After(after) {
 			t.Fatalf("date = %v, want between %v and %v", got, before, after)

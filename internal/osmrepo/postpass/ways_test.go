@@ -134,7 +134,7 @@ func iterWayRow(t *testing.T, id int64, nodeIDs []int64, tags map[string]string,
 	return wayRowJSON(t, id, nodeIDs, tags, map[string]any{"geom": encodeWKBBase64(t, geom)})
 }
 
-func wayIDs(ways []osmrepo.Way) []osm.WayID {
+func wayIDs(ways []classifiedWay) []osm.WayID {
 	ids := make([]osm.WayID, len(ways))
 	for i, way := range ways {
 		ids[i] = way.Object.ID
@@ -142,10 +142,10 @@ func wayIDs(ways []osmrepo.Way) []osm.WayID {
 	return ids
 }
 
-func collectWays(t *testing.T, repo *Repository) []osmrepo.Way {
+func collectWays(t *testing.T, repo *Repository) []classifiedWay {
 	t.Helper()
-	var ways []osmrepo.Way
-	for way, err := range repo.IterWays() {
+	var ways []classifiedWay
+	for way, err := range repo.iterWays() {
 		if err != nil {
 			t.Fatalf("IterWays: %v", err)
 		}
@@ -655,7 +655,7 @@ func TestIterWaysHTTPErrorIsFatal(t *testing.T) {
 
 	repo := newTestRepository(t, srv.URL, func(c *Config) { c.MaxRetries = 1 })
 	var gotErr error
-	for way, err := range repo.IterWays() {
+	for way, err := range repo.iterWays() {
 		if way.Object != nil {
 			t.Errorf("yielded %v with an error", way.Object)
 		}

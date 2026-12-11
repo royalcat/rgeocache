@@ -7,13 +7,16 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/paulmach/orb"
 	"github.com/paulmach/osm"
+	"github.com/royalcat/osmpbfdb"
+	cachemodel "github.com/royalcat/rgeocache/cachesaver/model"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
 // domainDB is an osmpbfdb.OsmDB serving a fixed object set through its
 // iterators and lookups. It counts how many times each stream is opened, so a
-// projection that scans a raw stream twice is visible.
+// projection that scans a source stream twice is visible.
 type domainDB struct {
 	nodes     []*osm.Node
 	ways      []*osm.Way
@@ -31,7 +34,7 @@ func (d *domainDB) GetNode(id osm.NodeID) (*osm.Node, error) {
 			return node, nil
 		}
 	}
-	return nil, osmrepo.ErrNotFound
+	return nil, osmpbfdb.ErrNotFound
 }
 
 func (d *domainDB) GetWay(id osm.WayID) (*osm.Way, error) {
@@ -251,6 +254,7 @@ func newDomainDB() *domainDB {
 					"name", "Region",
 					"name:ru", "Регион",
 				),
+				Members: osm.Members{{Type: osm.TypeWay, Ref: 100, Role: "outer"}},
 			},
 			{
 				ID:   26,
@@ -275,64 +279,112 @@ func collect[T any](t *testing.T, seq iter.Seq2[T, error]) []T {
 	return out
 }
 
-// TestNativeDomainMatchesProjector pins the native PBF projection to the
-// adapter's output: for the same raw source and order, every domain stream
-// yields identical records.
-func TestNativeDomainMatchesProjector(t *testing.T) {
-	logger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
-	defer slog.SetDefault(logger)
-
-	native := New(newDomainDB(), WithLocale("ru"))
-	adapted := osmrepo.NewProjector(native, "ru")
+// TestNativeDomainStreams pins the native PBF projection against explicit
+// golden records: address points, way features and relation roles.
+func TestNativeDomainStreams(t *testing.T) {
+	repo := New(newDomainDB(), WithLocale("ru"))
 
 	t.Run("address points", func(t *testing.T) {
-		got := collect(t, native.IterAddressPoints())
-		want := collect(t, adapted.IterAddressPoints())
+		got := collect(t, repo.IterAddressPoints())
+		want := []osmrepo.AddressPoint{{
+			Lon: 10, Lat: 20,
+			Name:        osmrepo.LocalizedNames{Official: "House", Localized: "Дом"},
+			Street:      osmrepo.LocalizedNames{Official: "Main Street", Localized: "Главная улица"},
+			HouseNumber: "12",
+			City:        osmrepo.LocalizedNames{Official: "Town", Localized: "Город"},
+		}}
 		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("native address points = %+v, want the adapter's %+v", got, want)
-		}
-		if len(got) != 1 || got[0].Name != (osmrepo.LocalizedNames{Official: "House", Localized: "Дом"}) {
-			t.Fatalf("address points = %+v", got)
+			t.Fatalf("address points = %+v, want %+v", got, want)
 		}
 	})
 
 	t.Run("way features", func(t *testing.T) {
-		got := collect(t, native.IterWayFeatures())
-		want := collect(t, adapted.IterWayFeatures())
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("native way features = %+v, want the adapter's %+v", got, want)
-		}
+		got := collect(t, repo.IterWayFeatures())
 		if len(got) != 2 {
 			t.Fatalf("way features = %d, want the road and the building", len(got))
+		}
+
+		road := got[0]
+		if road.ID != 10 || road.Road == nil || road.Building != nil {
+			t.Fatalf("first feature = %+v, want road 10", road)
+		}
+		if road.Road.Ref != "A1" ||
+			road.Road.Class != cachemodel.GraphClassPrimary ||
+			road.Road.Oneway != cachemodel.GraphOnewayForward {
+			t.Errorf("road = %+v, want ref A1, primary, forward", road.Road)
+		}
+		if road.Road.Name != (osmrepo.LocalizedNames{Official: "Main Road", Localized: "Главная дорога"}) ||
+			road.Road.Street != (osmrepo.LocalizedNames{Official: "Central Street", Localized: "Центральная улица"}) ||
+			road.Road.City != (osmrepo.LocalizedNames{Official: "Town", Localized: "Город"}) {
+			t.Errorf("road names = %+v, want the localized tags", road.Road)
+		}
+		wantNodes := []osmrepo.RoadNode{
+			{ID: 1, Lon: 10, Lat: 20, Found: true},
+			{ID: 2},
+		}
+		if !reflect.DeepEqual(road.Road.Nodes, wantNodes) {
+			t.Errorf("road nodes = %+v, want %+v", road.Road.Nodes, wantNodes)
+		}
+
+		building := got[1]
+		if building.ID != 11 || building.Building == nil || building.Road != nil {
+			t.Fatalf("second feature = %+v, want building 11", building)
+		}
+		if building.Building.HouseNumber != "7" ||
+			building.Building.Name != (osmrepo.LocalizedNames{Official: "Building", Localized: "Здание"}) ||
+			building.Building.Street != (osmrepo.LocalizedNames{Official: "Main Street", Localized: "Главная улица"}) {
+			t.Errorf("building = %+v, want house 7 and localized names", building.Building)
+		}
+		wantBuildingNodes := []osmrepo.RoadNode{{ID: 3}, {ID: 4}}
+		if !reflect.DeepEqual(building.Building.WayNodes, wantBuildingNodes) {
+			t.Errorf("building nodes = %+v, want %+v", building.Building.WayNodes, wantBuildingNodes)
 		}
 	})
 
 	t.Run("relation features", func(t *testing.T) {
-		got := collect(t, native.IterRelationFeatures())
-		want := collect(t, adapted.IterRelationFeatures())
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("native relation features = %+v, want the adapter's %+v", got, want)
-		}
-		// The multipolygon building, two areas (one with unusable
-		// geometry), the mixed relation, the boundary building and the
-		// zone-only relation; the route relation is not geometry.
+		got := collect(t, repo.IterRelationFeatures())
 		if len(got) != 6 {
 			t.Fatalf("relation features = %d, want 6", len(got))
+		}
+		want := []struct {
+			id       int64
+			building bool
+			area     bool
+		}{
+			{20, true, false},
+			{21, false, true},
+			{22, false, true},
+			{23, true, true},
+			{24, true, false},
+			{25, false, false},
+		}
+		for i, exp := range want {
+			feature := got[i]
+			if feature.ID != exp.id ||
+				(feature.Building != nil) != exp.building ||
+				(feature.Area != nil) != exp.area {
+				t.Errorf("feature %d = %+v, want relation %d building=%v area=%v",
+					i, feature, exp.id, exp.building, exp.area)
+			}
 		}
 	})
 
 	t.Run("zones", func(t *testing.T) {
-		got := collect(t, native.IterZones())
-		want := collect(t, adapted.IterZones())
+		got := collect(t, repo.IterZones())
+		want := []osmrepo.Zone{{
+			ID:      25,
+			Kind:    osmrepo.ZoneRegion,
+			Names:   osmrepo.LocalizedNames{Official: "Region", Localized: "Регион"},
+			Polygon: orb.MultiPolygon{{{{10, 10}, {11, 10}, {11, 11}, {10, 11}, {10, 10}}}},
+		}}
 		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("native zones = %+v, want the adapter's %+v", got, want)
+			t.Fatalf("zones = %+v, want %+v", got, want)
 		}
 	})
 }
 
 // TestNativeDomainScansRawStreamOnce guards the stream wrapping: one projected
-// stream opens exactly the raw stream it projects, never two.
+// stream opens exactly the source stream it projects, never two.
 func TestNativeDomainScansRawStreamOnce(t *testing.T) {
 	t.Run("address points", func(t *testing.T) {
 		db := newDomainDB()
@@ -423,5 +475,25 @@ func TestNativeRelationFeatureYieldSkipsZoneOnly(t *testing.T) {
 	}
 	if len(zoneOnly) != 1 || zoneOnly[0].ID != 25 {
 		t.Fatalf("zone-only features = %+v, want relation 25", zoneOnly)
+	}
+}
+
+// TestNodeCoords pins the optional NodeResolver implementation: resolved nodes
+// carry their coordinates, a missing node reports Found == false without
+// failing the batch.
+func TestNodeCoords(t *testing.T) {
+	repo := New(newDomainDB())
+	ids := []osm.NodeID{1, 2, 99}
+	dst := make([]osmrepo.RoadNode, len(ids))
+	if err := repo.NodeCoords(ids, dst); err != nil {
+		t.Fatalf("NodeCoords: %v", err)
+	}
+	want := []osmrepo.RoadNode{
+		{ID: 1, Lon: 10, Lat: 20, Found: true},
+		{ID: 2, Lon: 30, Lat: 40, Found: true},
+		{ID: 99},
+	}
+	if !reflect.DeepEqual(dst, want) {
+		t.Fatalf("NodeCoords = %+v, want %+v", dst, want)
 	}
 }

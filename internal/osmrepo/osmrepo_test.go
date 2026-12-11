@@ -281,10 +281,10 @@ func (f fakeWays) GetWay(id osm.WayID) (*osm.Way, error) {
 	return way, nil
 }
 
-// fakeNodeCoords is a NodeCoordsGetter over a map.
-type fakeNodeCoords map[osm.NodeID]NodeCoord
+// fakeNodeCoords is a NodeResolver over a map.
+type fakeNodeCoords map[osm.NodeID]RoadNode
 
-func (f fakeNodeCoords) NodeCoords(ids []osm.NodeID, dst []NodeCoord) error {
+func (f fakeNodeCoords) NodeCoords(ids []osm.NodeID, dst []RoadNode) error {
 	for i, id := range ids {
 		dst[i] = f[id]
 	}
@@ -445,7 +445,7 @@ func TestBuildPolygonReportsMissingNodes(t *testing.T) {
 }
 
 var _ WayGetter = fakeWays{}
-var _ NodeCoordsGetter = fakeNodeCoords{}
+var _ NodeResolver = fakeNodeCoords{}
 
 func TestClassifyZone(t *testing.T) {
 	cases := []struct {

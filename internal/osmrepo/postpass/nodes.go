@@ -45,10 +45,10 @@ func envelopeExpr(b orb.Bound) string {
 		sqlFloat(b.Max.Y()) + ",4326)"
 }
 
-// IterAddressNodes yields the address nodes inside the configured bbox,
+// iterAddressNodes yields the address nodes inside the configured bbox,
 // ordered by osm_id. Pages are fetched one at a time; the iterator stops on the
 // first short page or on the first error, which is yielded as the second value.
-func (r *Repository) IterAddressNodes() iter.Seq2[*osm.Node, error] {
+func (r *Repository) iterAddressNodes() iter.Seq2[*osm.Node, error] {
 	return func(yield func(*osm.Node, error) bool) {
 		ctx := context.Background()
 		var last int64

@@ -1,15 +1,14 @@
-// Package osmrepo defines the classified OSM repository the generator reads.
-// The PBF implementation lives in osmrepo/pbf; other sources (prepared exports,
-// Postpass, ...) can implement the same raw interface and share the Projector
-// that turns raw OSM objects into the generator's domain records.
+// Package osmrepo defines the projected OSM repository the generator reads.
+// The PBF implementation lives in osmrepo/pbf; Postpass and Overpass implement
+// the same domain streams over their own transports.
 //
-// RawRepository is the source-native stream: every source applies the same
-// classification rules (ClassifyWay, ClassifyRelation, ClassifyZone) and yields
-// only the objects the generator consumes, tagged with their kind. Repository is
-// the projected stream the generator consumes: typed address points, roads,
-// buildings and areas with their names already split into official and
-// localized forms. The PBF, Postpass and Overpass sources implement both
-// natively; Projector adapts a source that only implements the raw interface.
+// Every source applies the same classification rules (ClassifyWay,
+// ClassifyRelation, ClassifyZone) and yields only the domain records the
+// generator consumes: typed address points, roads, buildings, areas, zones and
+// name translations, with names already split into official and localized
+// forms. A source that carries way coordinates itself (Postpass, Overpass)
+// fills RoadNode.Found; a source that does not (PBF) leaves it false and the
+// generator resolves those nodes through the optional NodeResolver.
 package osmrepo
 
 import (
@@ -58,56 +57,16 @@ type Repository interface {
 }
 
 // NodeResolver resolves locations for the way nodes a projected stream leaves
-// unresolved. It is transitional: the PBF source resolves them through it,
-// Postpass and Overpass ways carry every coordinate themselves, and the raw
-// adapter forwards it to the raw repository.
+// unresolved (RoadNode.Found == false). It is optional: Postpass and Overpass
+// ways carry every coordinate themselves, while a PBF way only names its nodes
+// and the generator resolves them in parallel batches through this interface.
+// It is a lookup helper, not a raw object stream; a source that does not
+// implement it simply cannot serve a PBF-style coordinate-less way.
 type NodeResolver interface {
 	// NodeCoords resolves the locations of ids into dst. dst must have room
 	// for every id. A missing node has Found == false and is not an error by
 	// itself.
-	NodeCoords(ids []osm.NodeID, dst []NodeCoord) error
-}
-
-// RawRepository is the source-native classified OSM stream. The PBF, Postpass
-// and Overpass sources implement it directly, and each also implements the
-// projected Repository natively; Projector remains for a source that only
-// implements this raw interface.
-type RawRepository interface {
-	// IterAddressNodes yields nodes that classify as address buildings, in
-	// source order.
-	IterAddressNodes() iter.Seq2[*osm.Node, error]
-	// IterWays yields the relevant ways, in source order.
-	IterWays() iter.Seq2[Way, error]
-	// IterRelations yields the relevant geometry relations, in source order.
-	// Name translations are a separate stream in IterTranslations.
-	IterRelations() iter.Seq2[Relation, error]
-	// IterZones yields the boundary and place zones the border trees and the
-	// zone output consume, in source order, with their assembled polygons.
-	IterZones() iter.Seq2[Zone, error]
-	// IterTranslations yields the name translations carried by associatedStreet
-	// and route relations, in source order. It is a required operation; a
-	// repository with no locale configured returns an empty stream.
-	IterTranslations() iter.Seq2[NameTranslation, error]
-
-	// RelationPolygon returns the geometry of a relation yielded by
-	// IterRelations. Zones carry their polygon in Zone.Polygon instead.
-	RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, error)
-	// NodeCoords resolves the locations of ids into dst. dst must have room
-	// for every id. A missing node has Found == false and is not an error by
-	// itself.
-	NodeCoords(ids []osm.NodeID, dst []NodeCoord) error
-
-	// Counts reports approximate stream sizes. They are used for progress
-	// output and may be overestimates or zero.
-	Counts() Counts
-	// PlanTiles splits the repository's configured area into independently
-	// generatable tiles; see TilePlanner.
-	PlanTiles(TileOptions) ([]Tile, error)
-	// Metadata describes the data the repository serves.
-	Metadata() Metadata
-	// Stats reports the counters of the node coordinate cache, if any.
-	Stats() CoordCacheStats
-	Close() error
+	NodeCoords(ids []osm.NodeID, dst []RoadNode) error
 }
 
 // WayKind is the role a way plays in the cache.
@@ -119,12 +78,6 @@ const (
 	// WayBuilding is an addressable building drawn as a way.
 	WayBuilding
 )
-
-// Way is one classified way.
-type Way struct {
-	Object *osm.Way
-	Kind   WayKind
-}
 
 // RelationKind is one role a relation plays in the cache. A relation can carry
 // several roles at once (an administrative boundary that is also a protected
@@ -148,12 +101,6 @@ type RelationKinds uint8
 
 // Has reports whether kind is set.
 func (k RelationKinds) Has(kind RelationKind) bool { return uint8(k)&uint8(kind) != 0 }
-
-// Relation is one classified relation.
-type Relation struct {
-	Object *osm.Relation
-	Kinds  RelationKinds
-}
 
 // NameTranslation is one official -> localized name pair.
 type NameTranslation struct {
@@ -309,13 +256,6 @@ func ClassifyRelation(tags osm.Tags) RelationKinds {
 	}
 
 	return kinds
-}
-
-// NodeCoord is the location of a node resolved by NodeCoords. Found is false
-// when the node is not in the repository.
-type NodeCoord struct {
-	Lon, Lat float64
-	Found    bool
 }
 
 // CoordCacheStats are the counters of a node coordinate cache.

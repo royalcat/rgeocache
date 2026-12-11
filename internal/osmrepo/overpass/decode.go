@@ -39,11 +39,11 @@ type geometryPoint struct {
 	Lon float64 `json:"lon"`
 }
 
-// IterAddressNodes yields the addressable nodes inside the configured bbox, in
+// iterAddressNodes yields the addressable nodes inside the configured bbox, in
 // the response order (ascending object id). The address condition is checked
 // again after decoding, so an element that does not satisfy it is skipped even
 // if the endpoint returns it.
-func (r *Repository) IterAddressNodes() iter.Seq2[*osm.Node, error] {
+func (r *Repository) iterAddressNodes() iter.Seq2[*osm.Node, error] {
 	return func(yield func(*osm.Node, error) bool) {
 		elements, err := r.query(context.Background(), r.addressNodesQuery())
 		if err != nil {
@@ -78,24 +78,30 @@ func (r *Repository) IterAddressNodes() iter.Seq2[*osm.Node, error] {
 	}
 }
 
-// IterWays yields the classified ways inside the configured bbox, in the
+// classifiedWay is one way with the role the shared classifier assigned.
+type classifiedWay struct {
+	Object *osm.Way
+	Kind   osmrepo.WayKind
+}
+
+// iterWays yields the classified ways inside the configured bbox, in the
 // response order (ascending object id). A way whose tags classify as neither a
 // road nor an addressable building is skipped.
 //
 // A single malformed way is logged and skipped; HTTP and response-level errors
 // end the iteration and are yielded as the second value.
-func (r *Repository) IterWays() iter.Seq2[osmrepo.Way, error] {
-	return func(yield func(osmrepo.Way, error) bool) {
+func (r *Repository) iterWays() iter.Seq2[classifiedWay, error] {
+	return func(yield func(classifiedWay, error) bool) {
 		elements, err := r.query(context.Background(), r.waysQuery())
 		if err != nil {
-			yield(osmrepo.Way{}, err)
+			yield(classifiedWay{}, err)
 			return
 		}
 
 		for i, raw := range elements {
 			el, err := decodeElement(raw)
 			if err != nil {
-				yield(osmrepo.Way{}, fmt.Errorf("overpass: decode element %d: %w", i, err))
+				yield(classifiedWay{}, fmt.Errorf("overpass: decode element %d: %w", i, err))
 				return
 			}
 			if el.Type != "way" {
@@ -105,7 +111,7 @@ func (r *Repository) IterWays() iter.Seq2[osmrepo.Way, error] {
 			if !ok {
 				continue
 			}
-			if !yield(osmrepo.Way{Object: way, Kind: kind}, nil) {
+			if !yield(classifiedWay{Object: way, Kind: kind}, nil) {
 				return
 			}
 		}

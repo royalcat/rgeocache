@@ -21,7 +21,7 @@ type nodeScratch struct {
 	out    []resolvedNode
 	ids    []osm.NodeID
 	idx    []int
-	coords []osmrepo.NodeCoord
+	coords []osmrepo.RoadNode
 }
 
 var nodeScratchPool = sync.Pool{New: func() any { return new(nodeScratch) }}
@@ -32,7 +32,7 @@ func putNodeScratch(s *nodeScratch) { nodeScratchPool.Put(s) }
 // resolveNodes returns the location of every node of a projected way, in
 // order. Nodes that carry their own coordinates (Postpass and Overpass ways)
 // are used as they are; the rest are looked up through the repository's
-// transitional NodeResolver in one batch, which lets the source serve
+// optional NodeResolver in one batch, which lets the PBF source serve
 // consecutive nodes from the same decoded block.
 //
 // The result aliases s and is valid until s is reused or returned to the pool.
@@ -57,7 +57,7 @@ func (f *GeoGen) resolveNodes(nodes []osmrepo.RoadNode, s *nodeScratch) []resolv
 			err = resolver.NodeCoords(ids, s.coords)
 		} else {
 			for i := range s.coords {
-				s.coords[i] = osmrepo.NodeCoord{}
+				s.coords[i] = osmrepo.RoadNode{}
 			}
 		}
 		for j, c := range s.coords {

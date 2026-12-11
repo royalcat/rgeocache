@@ -6,11 +6,9 @@ import (
 )
 
 // The projection helpers turn one raw OSM object into the domain record the
-// generator consumes. They are the single definition of that mapping: Projector
-// applies them to the source-native streams, and a source that can classify and
-// yield domain records itself (the PBF, Postpass and Overpass repositories)
-// applies the same functions to its own objects, so both paths produce
-// identical records.
+// generator consumes. They are the single definition of that mapping: the PBF,
+// Postpass and Overpass repositories apply them to their own decoded objects,
+// so every source produces identical records for the same OSM input.
 
 // ProjectAddressPoint projects one raw address node. The raw source already
 // filters to addressable buildings, so every node becomes a point.

@@ -55,10 +55,10 @@ func squareWay(id int64, lat, lon, size float64) string {
 	return wayElement(id, nodes, geometry, `{}`)
 }
 
-func collectRelations(t *testing.T, repo *Repository) ([]osmrepo.Relation, error) {
+func collectRelations(t *testing.T, repo *Repository) ([]classifiedRelation, error) {
 	t.Helper()
-	var relations []osmrepo.Relation
-	for rel, err := range repo.IterRelations() {
+	var relations []classifiedRelation
+	for rel, err := range repo.iterRelations() {
 		if err != nil {
 			return relations, err
 		}
@@ -79,7 +79,7 @@ func collectTranslations(t *testing.T, repo *Repository) ([]osmrepo.NameTranslat
 	return translations, nil
 }
 
-func relationIDs(relations []osmrepo.Relation) []osm.RelationID {
+func relationIDs(relations []classifiedRelation) []osm.RelationID {
 	ids := make([]osm.RelationID, len(relations))
 	for i, rel := range relations {
 		ids[i] = rel.Object.ID
@@ -175,9 +175,9 @@ func TestRelationsGeometryRequestAndDecoding(t *testing.T) {
 		}
 	}
 
-	poly, err := repo.RelationPolygon(buildingRel.Object)
+	poly, err := repo.relationPolygon(buildingRel.Object)
 	if err != nil {
-		t.Fatalf("RelationPolygon(500): %v", err)
+		t.Fatalf("relationPolygon(500): %v", err)
 	}
 	if len(poly) != 1 || len(poly[0]) != 2 {
 		t.Fatalf("relation 500 polygon = %d polygons with %d rings, want 1 with 2", len(poly), len(poly[0]))
@@ -195,13 +195,13 @@ func TestRelationsGeometryRequestAndDecoding(t *testing.T) {
 		t.Errorf("relation 500 inner ring is not a closed 5-point ring: %v", inner)
 	}
 
-	// RelationPolygon hands out copies: the generator simplifies some
+	// relationPolygon hands out copies: the generator simplifies some
 	// polygons in place, and the scan replays the same geometry on the second
 	// IterRelations call.
 	outer[0] = orb.Point{-100, -100}
-	again, err := repo.RelationPolygon(buildingRel.Object)
+	again, err := repo.relationPolygon(buildingRel.Object)
 	if err != nil {
-		t.Fatalf("second RelationPolygon(500): %v", err)
+		t.Fatalf("second relationPolygon(500): %v", err)
 	}
 	if got := again[0][0][0]; got != (orb.Point{1, 1}) {
 		t.Errorf("stored polygon changed to %v after mutating the returned copy", got)
@@ -212,9 +212,9 @@ func TestRelationsGeometryRequestAndDecoding(t *testing.T) {
 	if mixed.Kinds != wantKinds {
 		t.Errorf("relation 550 kinds = %v, want %v", mixed.Kinds, wantKinds)
 	}
-	mixedPoly, err := repo.RelationPolygon(mixed.Object)
+	mixedPoly, err := repo.relationPolygon(mixed.Object)
 	if err != nil {
-		t.Fatalf("RelationPolygon(550): %v", err)
+		t.Fatalf("relationPolygon(550): %v", err)
 	}
 	if len(mixedPoly) != 1 || len(mixedPoly[0]) != 1 {
 		t.Fatalf("relation 550 polygon = %d polygons with %d rings, want 1 with 1", len(mixedPoly), len(mixedPoly[0]))
@@ -224,9 +224,9 @@ func TestRelationsGeometryRequestAndDecoding(t *testing.T) {
 	}
 
 	for _, rel := range []*osm.Relation{nil, {ID: 551}} {
-		poly, err := repo.RelationPolygon(rel)
+		poly, err := repo.relationPolygon(rel)
 		if !errors.Is(err, osmrepo.ErrNotFound) || poly != nil {
-			t.Errorf("RelationPolygon(unknown) = %v, %v; want nil, ErrNotFound", poly, err)
+			t.Errorf("relationPolygon(unknown) = %v, %v; want nil, ErrNotFound", poly, err)
 		}
 	}
 }
@@ -370,8 +370,8 @@ func TestRelationScanIsCached(t *testing.T) {
 	if len(first) != 1 {
 		t.Fatalf("got %d relations, want the geometry relation only", len(first))
 	}
-	if _, err := repo.RelationPolygon(first[0].Object); err != nil {
-		t.Errorf("RelationPolygon after the second call: %v", err)
+	if _, err := repo.relationPolygon(first[0].Object); err != nil {
+		t.Errorf("relationPolygon after the second call: %v", err)
 	}
 
 	translationsFirst, err := collectTranslations(t, repo)
@@ -477,8 +477,8 @@ func TestRelationWithoutUsableGeometryIsSkipped(t *testing.T) {
 	if got, want := relationIDs(relations), []osm.RelationID{802}; !equalRelationIDs(got, want) {
 		t.Fatalf("relation ids = %v, want %v", got, want)
 	}
-	if poly, err := repo.RelationPolygon(relations[0].Object); err != nil || len(poly) != 1 {
-		t.Errorf("RelationPolygon(802) = %v, %v; want a polygon", poly, err)
+	if poly, err := repo.relationPolygon(relations[0].Object); err != nil || len(poly) != 1 {
+		t.Errorf("relationPolygon(802) = %v, %v; want a polygon", poly, err)
 	}
 
 	logs := logBuf.String()

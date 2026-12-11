@@ -72,11 +72,11 @@ func sourceOptionsFromCommand(cmd *cli.Command, locale string) sourceOptions {
 	}
 }
 
-// openSourceRepository constructs the raw source repository selected by plan.
-// PBF inputs are memory-mapped read-only and stay open until the returned
+// openSourceRepository constructs the domain source repository selected by
+// plan. PBF inputs are memory-mapped read-only and stay open until the returned
 // repository is closed. tracker receives the PBF open stage; it may be nil, as
 // in tile planning, which only reads counts and writes neither spool nor cache.
-func openSourceRepository(plan sourcePlan, cmd *cli.Command, tracker *progress.Tracker) (osmrepo.RawRepository, error) {
+func openSourceRepository(plan sourcePlan, cmd *cli.Command, tracker *progress.Tracker) (osmrepo.Repository, error) {
 	log := slog.Default()
 	switch {
 	case plan.Postpass != nil:
@@ -142,29 +142,14 @@ func openSourceRepository(plan sourcePlan, cmd *cli.Command, tracker *progress.T
 	return &mappedRepository{Repository: pbf.New(osmdb, pbf.WithLocale(plan.Locale)), files: files}, nil
 }
 
-// projectedRepository returns raw itself when the source natively implements
-// the projected osmrepo.Repository (the PBF, Postpass and Overpass sources do)
-// and otherwise wraps it in a Projector. The returned repository owns raw's
-// lifetime: closing it closes the source exactly once.
-func projectedRepository(raw osmrepo.RawRepository, locale string) osmrepo.Repository {
-	if projected, ok := raw.(osmrepo.Repository); ok {
-		return projected
-	}
-	return osmrepo.NewProjector(raw, locale)
-}
-
-// mappedRepository closes the mmap files behind a PBF repository. It exposes
-// both the raw interface used by tile planning and the projected interface
-// used by generation; the embedded PBF repository implements both.
+// mappedRepository closes the mmap files behind a PBF repository. The embedded
+// PBF repository is the domain source generation and tile planning use.
 type mappedRepository struct {
 	*pbf.Repository
 	files []io.Closer
 }
 
-var (
-	_ osmrepo.RawRepository = (*mappedRepository)(nil)
-	_ osmrepo.Repository    = (*mappedRepository)(nil)
-)
+var _ osmrepo.Repository = (*mappedRepository)(nil)
 
 // Close closes the database first: it may still read through the mappings.
 func (r *mappedRepository) Close() error {

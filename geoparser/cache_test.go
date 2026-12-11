@@ -101,7 +101,7 @@ func TestFillRelCacheZones(t *testing.T) {
 
 	config := ConfigDefault()
 	config.PreferredLocalization = "ru"
-	gen, err := NewGeoGen(osmrepo.NewProjector(source, config.PreferredLocalization), config)
+	gen, err := NewGeoGen(source, config)
 	if err != nil {
 		t.Fatal(err)
 	}

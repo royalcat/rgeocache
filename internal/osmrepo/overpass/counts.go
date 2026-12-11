@@ -12,8 +12,8 @@ import (
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
-// Counts implements osmrepo.RawRepository. It issues one `out count` query per
-// stream the generator consumes and maps the totals to the matching field:
+// Counts issues one `out count` query per stream the generator consumes and
+// maps the totals to the matching field:
 // address nodes, road ways, building ways, building relations, area relations
 // and, when Config.Locale is set, translation relations. The result is cached,
 // including failures, so the progress stages that ask cannot repeat the queries.
@@ -50,7 +50,7 @@ func (r *Repository) cachedCounts() (osmrepo.Counts, error) {
 	return r.counts, r.countsErr
 }
 
-// PlanTiles implements osmrepo.RawRepository. It splits Config.BBox into tiles
+// PlanTiles implements osmrepo.TilePlanner. It splits Config.BBox into tiles
 // whose approximate workload (osmrepo.Counts.Work) fits TileOptions.
 //
 // Every candidate tile is measured with the count queries for that bbox. The

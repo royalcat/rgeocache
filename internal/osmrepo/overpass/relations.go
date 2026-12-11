@@ -20,23 +20,28 @@ import (
 // escape the key is rejected in New.
 var localePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
-// IterRelations implements osmrepo.RawRepository. It yields the classified
-// building and area relations the generator consumes, ascending by relation id
-// and at most once per id. Zones have their own stream in IterZones and are not
-// returned here unless the same relation also classifies as a building or an
-// area; name translations have their own stream in IterTranslations.
+// classifiedRelation is one relation with every geometry role it plays.
+type classifiedRelation struct {
+	Object *osm.Relation
+	Kinds  osmrepo.RelationKinds
+}
+
+// iterRelations yields the classified building and area relations the
+// generator consumes, ascending by relation id and at most once per id. Zones
+// have their own stream in IterZones and are not returned here unless the same
+// relation also classifies as a building or an area; name translations have
+// their own stream in IterTranslations.
 //
 // The geometry of every relation is recorded before the relation is yielded, so
-// RelationPolygon can serve the workers that consume it. A single relation
-// whose member ways are missing or whose rings do not close is logged and
-// skipped, matching the generator's per-object error handling. HTTP,
-// response-level and timestamp errors end the iteration and are yielded as the
-// second value.
-func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
-	return func(yield func(osmrepo.Relation, error) bool) {
+// relationPolygon can serve the projected feature. A single relation whose
+// member ways are missing or whose rings do not close is logged and skipped,
+// matching the generator's per-object error handling. HTTP, response-level and
+// timestamp errors end the iteration and are yielded as the second value.
+func (r *Repository) iterRelations() iter.Seq2[classifiedRelation, error] {
+	return func(yield func(classifiedRelation, error) bool) {
 		relations, err := r.relationScan()
 		if err != nil {
-			yield(osmrepo.Relation{}, err)
+			yield(classifiedRelation{}, err)
 			return
 		}
 		for _, rel := range relations {
@@ -47,9 +52,8 @@ func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
 	}
 }
 
-// IterTranslations implements osmrepo.RawRepository. It yields the name
-// translations carried by associatedStreet and route relations, ascending by
-// relation id. An empty Config.Locale yields an empty stream without issuing
+// IterTranslations yields the name translations carried by associatedStreet
+// and route relations, ascending by relation id. An empty Config.Locale yields an empty stream without issuing
 // the global translation query. The scan is cached and replayed like the
 // relation scan. HTTP, response-level and timestamp errors end the iteration
 // and are yielded as the second value.
@@ -68,7 +72,7 @@ func (r *Repository) IterTranslations() iter.Seq2[osmrepo.NameTranslation, error
 	}
 }
 
-// IterZones implements osmrepo.RawRepository. It yields the admin and place zones
+// IterZones yields the admin and place zones
 // discovered around the bbox, ascending by relation id and at most once per id,
 // with their assembled polygons. Zone discovery is separate from the bbox
 // geometry query because a zone that contains the bbox may have no member way
@@ -103,15 +107,14 @@ func (r *Repository) zoneScan() ([]osmrepo.Zone, error) {
 	return r.zoneList, r.zoneErr
 }
 
-// RelationPolygon implements osmrepo.RawRepository. It returns the geometry
-// assembled for a relation by the relation scan. Translation relations, zone
-// relations (which carry their polygon in Zone.Polygon) and unknown ids report
-// osmrepo.ErrNotFound.
+// relationPolygon returns the geometry assembled for a relation by the relation
+// scan. Translation relations, zone relations (which carry their polygon in
+// Zone.Polygon) and unknown ids report osmrepo.ErrNotFound.
 //
 // Every call returns a copy: the scan is cached and replayed, and a copy keeps
 // a caller that edits a polygon from changing the geometry a later call sees.
 // A copy also makes concurrent worker calls independent.
-func (r *Repository) RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, error) {
+func (r *Repository) relationPolygon(rel *osm.Relation) (orb.MultiPolygon, error) {
 	if rel == nil {
 		return nil, osmrepo.ErrNotFound
 	}
@@ -140,11 +143,12 @@ func cloneMultiPolygon(mp orb.MultiPolygon) orb.MultiPolygon {
 }
 
 // relationScan runs the relation queries once and replays their result. The
-// generator calls IterRelations twice (the fill-cache pass and the parse pass);
-// rebuilding the relation set and reissuing the queries would double the work
-// and could mix two Overpass snapshots. A failed scan is cached and replayed
-// too, so the second call cannot succeed where the first failed.
-func (r *Repository) relationScan() ([]osmrepo.Relation, error) {
+// generator calls the relation-feature stream twice (the fill-cache pass and
+// the parse pass); rebuilding the relation set and reissuing the queries would
+// double the work and could mix two Overpass snapshots. A failed scan is
+// cached and replayed too, so the second call cannot succeed where the first
+// failed.
+func (r *Repository) relationScan() ([]classifiedRelation, error) {
 	r.relOnce.Do(func() {
 		r.relList, r.relErr = r.loadRelations(context.Background())
 	})
@@ -162,7 +166,7 @@ func (r *Repository) translationScan() ([]osmrepo.NameTranslation, error) {
 
 // loadRelations reads the geometry relations. Zones are scanned separately by
 // loadZones and translations by loadTranslations.
-func (r *Repository) loadRelations(ctx context.Context) ([]osmrepo.Relation, error) {
+func (r *Repository) loadRelations(ctx context.Context) ([]classifiedRelation, error) {
 	return r.loadGeometryRelations(ctx)
 }
 
@@ -170,7 +174,7 @@ func (r *Repository) loadRelations(ctx context.Context) ([]osmrepo.Relation, err
 // the polygon of each one. The response holds the relations first and their
 // member ways after them (out body, then way(r) out body geom), so every
 // element is decoded before any relation is built.
-func (r *Repository) loadGeometryRelations(ctx context.Context) ([]osmrepo.Relation, error) {
+func (r *Repository) loadGeometryRelations(ctx context.Context) ([]classifiedRelation, error) {
 	elements, err := r.query(ctx, r.relationsQuery())
 	if err != nil {
 		return nil, err
@@ -181,7 +185,7 @@ func (r *Repository) loadGeometryRelations(ctx context.Context) ([]osmrepo.Relat
 		return nil, err
 	}
 
-	relations := make([]osmrepo.Relation, 0, len(candidates))
+	relations := make([]classifiedRelation, 0, len(candidates))
 	for _, rel := range candidates {
 		kinds := osmrepo.ClassifyRelation(rel.Tags)
 		if kinds == 0 {
@@ -195,7 +199,7 @@ func (r *Repository) loadGeometryRelations(ctx context.Context) ([]osmrepo.Relat
 		}
 		r.storePolygon(rel.ID, poly)
 
-		relations = append(relations, osmrepo.Relation{Object: rel, Kinds: kinds})
+		relations = append(relations, classifiedRelation{Object: rel, Kinds: kinds})
 	}
 	return relations, nil
 }
@@ -422,7 +426,7 @@ func (r *Repository) decodeRelationResponse(elements []json.RawMessage) (relatio
 }
 
 // storePolygon records the assembled geometry of a relation for
-// RelationPolygon.
+// relationPolygon.
 func (r *Repository) storePolygon(id osm.RelationID, poly orb.MultiPolygon) {
 	r.polysMu.Lock()
 	r.polys[int64(id)] = poly
@@ -451,7 +455,9 @@ func (r *Repository) buildRelationPolygon(rel *osm.Relation, ways relationWays) 
 		return nil, false
 	}
 
-	poly, err := osmrepo.BuildPolygon(rel.Members, ways, r)
+	// Member ways carry their coordinates in the response, so no node
+	// resolver is needed.
+	poly, err := osmrepo.BuildPolygon(rel.Members, ways, nil)
 	if err != nil {
 		r.logger.Warn("overpass: skipping relation with unusable geometry", "id", rel.ID, "error", err)
 		return nil, false

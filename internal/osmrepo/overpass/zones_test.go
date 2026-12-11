@@ -210,10 +210,10 @@ func TestZoneDiscoveryAndDecoding(t *testing.T) {
 		}
 	}
 
-	// Zones carry their own polygon; RelationPolygon stays for buildings and
+	// Zones carry their own polygon; relationPolygon stays for buildings and
 	// areas.
-	if _, err := repo.RelationPolygon(&osm.Relation{ID: 901}); !errors.Is(err, osmrepo.ErrNotFound) {
-		t.Errorf("RelationPolygon(zone) error = %v, want ErrNotFound", err)
+	if _, err := repo.relationPolygon(&osm.Relation{ID: 901}); !errors.Is(err, osmrepo.ErrNotFound) {
+		t.Errorf("relationPolygon(zone) error = %v, want ErrNotFound", err)
 	}
 }
 
@@ -685,7 +685,7 @@ func TestZoneScanTimestampChangeAgainstEarlierStream(t *testing.T) {
 	})
 
 	if _, err := collectNodes(t, repo); err != nil {
-		t.Fatalf("IterAddressNodes: %v", err)
+		t.Fatalf("iterAddressNodes: %v", err)
 	}
 	_, err := collectZones(t, repo)
 	if err == nil || !strings.Contains(err.Error(), "timestamp changed") {

@@ -14,16 +14,11 @@ type WayGetter interface {
 	GetWay(id osm.WayID) (*osm.Way, error)
 }
 
-// NodeCoordsGetter resolves node locations in batches without decoding whole
-// nodes.
-type NodeCoordsGetter interface {
-	NodeCoords(ids []osm.NodeID, dst []NodeCoord) error
-}
-
 // BuildPolygon assembles the geometry of a multipolygon relation from its
-// member ways. Outer and inner segments are joined into rings; segments that
-// do not close are skipped.
-func BuildPolygon(members osm.Members, ways WayGetter, nodes NodeCoordsGetter) (orb.MultiPolygon, error) {
+// member ways. Outer and inner segments are joined into rings; segments that do
+// not close are skipped. nodes resolves member way nodes that carry no
+// coordinates of their own; it may be nil when every way carries coordinates.
+func BuildPolygon(members osm.Members, ways WayGetter, nodes NodeResolver) (orb.MultiPolygon, error) {
 	var outer []segment
 	var inner []segment
 
@@ -116,7 +111,7 @@ func BuildPolygon(members osm.Members, ways WayGetter, nodes NodeCoordsGetter) (
 
 // wayLineString resolves the coordinates of a way's nodes and skips the ones
 // that cannot be placed.
-func wayLineString(nodes osm.WayNodes, getter NodeCoordsGetter) orb.LineString {
+func wayLineString(nodes osm.WayNodes, getter NodeResolver) orb.LineString {
 	out := make([]orb.Point, len(nodes))
 	ok := make([]bool, len(nodes))
 	ids := make([]osm.NodeID, 0, len(nodes))
@@ -132,8 +127,12 @@ func wayLineString(nodes osm.WayNodes, getter NodeCoordsGetter) orb.LineString {
 		idx = append(idx, i)
 	}
 
-	if len(ids) > 0 {
-		coords := make([]NodeCoord, len(ids))
+	if len(ids) > 0 && getter == nil {
+		for _, id := range ids {
+			slog.Default().Error("failed to get node", "id", id, "error", ErrNotFound.Error())
+		}
+	} else if len(ids) > 0 {
+		coords := make([]RoadNode, len(ids))
 		err := getter.NodeCoords(ids, coords)
 		for j, c := range coords {
 			switch {

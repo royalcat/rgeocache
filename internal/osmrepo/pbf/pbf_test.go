@@ -126,7 +126,7 @@ func TestIterRelationsSkipsTranslations(t *testing.T) {
 	repo := New(db, WithLocale("ru"))
 
 	var ids []osm.RelationID
-	for rel, err := range repo.IterRelations() {
+	for rel, err := range repo.iterRelations() {
 		if err != nil {
 			t.Fatalf("IterRelations: %v", err)
 		}

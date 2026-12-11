@@ -1,11 +1,17 @@
-// Package pbf adapts the osmpbfdb reader to osmrepo.RawRepository and to the
-// projected osmrepo.Repository, which it implements natively.
+// Package pbf provides the osmrepo.Repository domain streams backed by an
+// osmpbfdb database. The database is indexed by object id, so every stream
+// scans its object type in id order and applies the shared classification and
+// projection rules (osmrepo.ClassifyWay, ClassifyRelation, ClassifyZone and the
+// projection helpers) before yielding a domain record.
+//
+// Ways from a PBF file do not always carry their node coordinates, so the PBF
+// repository also implements osmrepo.NodeResolver: the generator resolves the
+// missing nodes in parallel batches through the database's coordinate cache.
 package pbf
 
 import (
 	"errors"
 	"iter"
-	"log/slog"
 	"slices"
 	"sync"
 
@@ -15,7 +21,7 @@ import (
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
-// Repository is an osmrepo.RawRepository backed by an osmpbfdb database.
+// Repository is an osmrepo.Repository backed by an osmpbfdb database.
 type Repository struct {
 	db     osmpbfdb.OsmDB
 	locale string
@@ -24,13 +30,14 @@ type Repository struct {
 // Option configures a PBF repository.
 type Option func(*Repository)
 
-// WithLocale sets the OSM locale key used by IterTranslations, for example
-// "ru", "be", "zh-Hans" or "sr-Latn". Empty disables the translation stream.
+// WithLocale sets the OSM locale key used by IterTranslations and the domain
+// projections, for example "ru", "be", "zh-Hans" or "sr-Latn". Empty disables
+// the translation stream and projects only official names.
 func WithLocale(locale string) Option {
 	return func(r *Repository) { r.locale = locale }
 }
 
-// New wraps db as an osmrepo.RawRepository.
+// New wraps db as an osmrepo.Repository.
 func New(db osmpbfdb.OsmDB, opts ...Option) *Repository {
 	r := &Repository{db: db}
 	for _, opt := range opts {
@@ -39,10 +46,21 @@ func New(db osmpbfdb.OsmDB, opts ...Option) *Repository {
 	return r
 }
 
-var _ osmrepo.RawRepository = (*Repository)(nil)
+// classifiedWay is one way with the role the shared classifier assigned.
+type classifiedWay struct {
+	Object *osm.Way
+	Kind   osmrepo.WayKind
+}
 
-// IterAddressNodes yields the address nodes of the database, in node id order.
-func (r *Repository) IterAddressNodes() iter.Seq2[*osm.Node, error] {
+// classifiedRelation is one relation with every geometry role it plays.
+type classifiedRelation struct {
+	Object *osm.Relation
+	Kinds  osmrepo.RelationKinds
+}
+
+// iterAddressNodes yields the raw address nodes of the database, in node id
+// order.
+func (r *Repository) iterAddressNodes() iter.Seq2[*osm.Node, error] {
 	return func(yield func(*osm.Node, error) bool) {
 		for node, err := range r.db.IterNodes() {
 			if err != nil {
@@ -59,13 +77,13 @@ func (r *Repository) IterAddressNodes() iter.Seq2[*osm.Node, error] {
 	}
 }
 
-// IterWays yields the ways the generator consumes, classified by kind, in way
+// iterWays yields the ways the generator consumes, classified by kind, in way
 // id order.
-func (r *Repository) IterWays() iter.Seq2[osmrepo.Way, error] {
-	return func(yield func(osmrepo.Way, error) bool) {
+func (r *Repository) iterWays() iter.Seq2[classifiedWay, error] {
+	return func(yield func(classifiedWay, error) bool) {
 		for way, err := range r.db.IterWays() {
 			if err != nil {
-				yield(osmrepo.Way{}, err)
+				yield(classifiedWay{}, err)
 				return
 			}
 			if way == nil {
@@ -75,21 +93,21 @@ func (r *Repository) IterWays() iter.Seq2[osmrepo.Way, error] {
 			if !ok {
 				continue
 			}
-			if !yield(osmrepo.Way{Object: way, Kind: kind}, nil) {
+			if !yield(classifiedWay{Object: way, Kind: kind}, nil) {
 				return
 			}
 		}
 	}
 }
 
-// IterRelations yields the geometry relations the generator consumes,
+// iterRelations yields the geometry relations the generator consumes,
 // classified by kind, in relation id order. Name-translation relations are not
-// geometry and come from IterTranslations.
-func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
-	return func(yield func(osmrepo.Relation, error) bool) {
+// geometry and come from the translation stream.
+func (r *Repository) iterRelations() iter.Seq2[classifiedRelation, error] {
+	return func(yield func(classifiedRelation, error) bool) {
 		for rel, err := range r.db.IterRelations() {
 			if err != nil {
-				yield(osmrepo.Relation{}, err)
+				yield(classifiedRelation{}, err)
 				return
 			}
 			if rel == nil {
@@ -99,74 +117,7 @@ func (r *Repository) IterRelations() iter.Seq2[osmrepo.Relation, error] {
 			if kinds == 0 {
 				continue
 			}
-			if !yield(osmrepo.Relation{Object: rel, Kinds: kinds}, nil) {
-				return
-			}
-		}
-	}
-}
-
-// IterTranslations yields the name translations carried by associatedStreet
-// and route relations, in relation id order. An empty locale yields an empty
-// stream without scanning the database.
-func (r *Repository) IterTranslations() iter.Seq2[osmrepo.NameTranslation, error] {
-	return func(yield func(osmrepo.NameTranslation, error) bool) {
-		if r.locale == "" {
-			return
-		}
-		for rel, err := range r.db.IterRelations() {
-			if err != nil {
-				yield(osmrepo.NameTranslation{}, err)
-				return
-			}
-			if rel == nil {
-				continue
-			}
-			switch rel.Tags.Find("type") {
-			case "associatedStreet", "route":
-			default:
-				continue
-			}
-			translation, ok := osmrepo.LocalizedPair(rel.Tags, r.locale)
-			if !ok {
-				continue
-			}
-			if !yield(translation, nil) {
-				return
-			}
-		}
-	}
-}
-
-// IterZones yields the boundary and place zones of the database, in relation id
-// order, with their polygons assembled from the member ways. A zone whose
-// polygon cannot be assembled is logged and skipped.
-func (r *Repository) IterZones() iter.Seq2[osmrepo.Zone, error] {
-	return func(yield func(osmrepo.Zone, error) bool) {
-		for rel, err := range r.db.IterRelations() {
-			if err != nil {
-				yield(osmrepo.Zone{}, err)
-				return
-			}
-			if rel == nil {
-				continue
-			}
-			kind, ok := osmrepo.ClassifyZone(rel.Tags)
-			if !ok {
-				continue
-			}
-			poly, err := r.RelationPolygon(rel)
-			if err != nil {
-				slog.Default().Warn("skipping zone with unusable geometry",
-					"id", rel.ID, "name", rel.Tags.Find("name"), "error", err)
-				continue
-			}
-			if !yield(osmrepo.Zone{
-				ID:      int64(rel.ID),
-				Kind:    kind,
-				Names:   osmrepo.LocalizedNamesFromTags(rel.Tags, "name", r.locale),
-				Polygon: poly,
-			}, nil) {
+			if !yield(classifiedRelation{Object: rel, Kinds: kinds}, nil) {
 				return
 			}
 		}
@@ -178,8 +129,8 @@ type wayGetterFunc func(id osm.WayID) (*osm.Way, error)
 
 func (f wayGetterFunc) GetWay(id osm.WayID) (*osm.Way, error) { return f(id) }
 
-// RelationPolygon assembles the geometry of a relation from its member ways.
-func (r *Repository) RelationPolygon(rel *osm.Relation) (orb.MultiPolygon, error) {
+// relationPolygon assembles the geometry of a relation from its member ways.
+func (r *Repository) relationPolygon(rel *osm.Relation) (orb.MultiPolygon, error) {
 	if rel == nil {
 		return nil, osmrepo.ErrNotFound
 	}
@@ -192,7 +143,7 @@ func (r *Repository) getWay(id osm.WayID) (*osm.Way, error) {
 }
 
 // coordScratchPool holds the osmpbfdb-typed destination buffers that NodeCoords
-// converts into osmrepo.NodeCoord buffers. The arrays contain no pointers, so
+// converts into osmrepo.RoadNode buffers. The arrays contain no pointers, so
 // they can be reused without clearing.
 var coordScratchPool = sync.Pool{
 	New: func() any {
@@ -201,16 +152,17 @@ var coordScratchPool = sync.Pool{
 	},
 }
 
-// NodeCoords resolves node locations. It uses the database's batch resolver
-// when available and otherwise looks every node up with GetNode; a missing node
-// is reported as Found == false, not as a batch error.
-func (r *Repository) NodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) error {
+// NodeCoords implements osmrepo.NodeResolver. It resolves node locations for
+// the way nodes a PBF way leaves unresolved. It uses the database's batch
+// resolver when available and otherwise looks every node up with GetNode; a
+// missing node is reported as Found == false, not as a batch error.
+func (r *Repository) NodeCoords(ids []osm.NodeID, dst []osmrepo.RoadNode) error {
 	if resolver, ok := r.db.(osmpbfdb.NodeCoordResolver); ok {
 		scratch := coordScratchPool.Get().(*[]osmpbfdb.NodeCoord)
 		coords := slices.Grow((*scratch)[:0], len(ids))[:len(ids)]
 		err := resolver.GetNodeCoords(ids, coords)
 		for i, c := range coords {
-			dst[i] = osmrepo.NodeCoord{Lon: c.Lon, Lat: c.Lat, Found: c.Found}
+			dst[i] = osmrepo.RoadNode{ID: ids[i], Lon: c.Lon, Lat: c.Lat, Found: c.Found}
 		}
 		*scratch = coords
 		coordScratchPool.Put(scratch)
@@ -222,14 +174,14 @@ func (r *Repository) NodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) error
 		node, err := r.db.GetNode(id)
 		switch {
 		case err != nil:
-			dst[i] = osmrepo.NodeCoord{}
+			dst[i] = osmrepo.RoadNode{ID: id}
 			if !errors.Is(err, osmpbfdb.ErrNotFound) && firstErr == nil {
 				firstErr = err
 			}
 		case node == nil:
-			dst[i] = osmrepo.NodeCoord{}
+			dst[i] = osmrepo.RoadNode{ID: id}
 		default:
-			dst[i] = osmrepo.NodeCoord{Lon: node.Lon, Lat: node.Lat, Found: true}
+			dst[i] = osmrepo.RoadNode{ID: id, Lon: node.Lon, Lat: node.Lat, Found: true}
 		}
 	}
 	return firstErr

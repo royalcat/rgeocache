@@ -8,26 +8,20 @@ import (
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
-// Repository implements both the source-native osmrepo.RawRepository and the
-// projected osmrepo.Repository. The projected streams apply the shared
-// osmrepo projection helpers to the same raw streams, so generation does not
-// need the adapter. The raw methods stay for --plan-tiles and the transitional
-// RawRepository interface.
+// Repository implements the osmrepo.Repository domain streams natively: the
+// streams apply the shared osmrepo projection helpers to the same Overpass
+// scans, so generation never materializes a raw object stream.
 //
-// Every projected stream reads its raw stream once. Overpass ways carry their
-// coordinates, so no way node is resolved through the transitional
-// NodeResolver.
-var (
-	_ osmrepo.RawRepository = (*Repository)(nil)
-	_ osmrepo.Repository    = (*Repository)(nil)
-)
+// Every domain stream reads its source stream once. Overpass ways carry their
+// coordinates, so the source does not implement osmrepo.NodeResolver.
+var _ osmrepo.Repository = (*Repository)(nil)
 
 // IterAddressPoints projects the address-node stream into address points. The
-// raw stream already filters to addressable buildings, so every node becomes a
-// point.
+// source stream already filters to addressable buildings, so every node becomes
+// a point.
 func (r *Repository) IterAddressPoints() iter.Seq2[osmrepo.AddressPoint, error] {
 	return func(yield func(osmrepo.AddressPoint, error) bool) {
-		for node, err := range r.IterAddressNodes() {
+		for node, err := range r.iterAddressNodes() {
 			if err != nil {
 				yield(osmrepo.AddressPoint{}, err)
 				return
@@ -48,7 +42,7 @@ func (r *Repository) IterAddressPoints() iter.Seq2[osmrepo.AddressPoint, error] 
 // coordinate ring for the generator to centroid.
 func (r *Repository) IterWayFeatures() iter.Seq2[osmrepo.WayFeature, error] {
 	return func(yield func(osmrepo.WayFeature, error) bool) {
-		for way, err := range r.IterWays() {
+		for way, err := range r.iterWays() {
 			if err != nil {
 				yield(osmrepo.WayFeature{}, err)
 				return
@@ -73,14 +67,14 @@ func (r *Repository) IterWayFeatures() iter.Seq2[osmrepo.WayFeature, error] {
 
 // IterRelationFeatures projects the geometry relation stream once into relation
 // features, in relation id order. The geometry the relation scan already
-// assembled and recorded is copied once through RelationPolygon and shared by
+// assembled and recorded is copied once through relationPolygon and shared by
 // the building and area records. A zone-only relation carries neither pointer
 // but is still yielded so the generator keeps the same seen and duplicate
 // counts. Both pointers are set when a relation is both a building and an area;
 // the generator applies its own precedence between them.
 func (r *Repository) IterRelationFeatures() iter.Seq2[osmrepo.RelationFeature, error] {
 	return func(yield func(osmrepo.RelationFeature, error) bool) {
-		for rel, err := range r.IterRelations() {
+		for rel, err := range r.iterRelations() {
 			if err != nil {
 				yield(osmrepo.RelationFeature{}, err)
 				return
@@ -105,7 +99,7 @@ func (r *Repository) IterRelationFeatures() iter.Seq2[osmrepo.RelationFeature, e
 			// multipolygon, so a boundary building needs no geometry at all.
 			var poly orb.MultiPolygon
 			if hasArea || rel.Object.Tags.Find("type") == "multipolygon" {
-				poly, err = r.RelationPolygon(rel.Object)
+				poly, err = r.relationPolygon(rel.Object)
 				if err != nil {
 					slog.Default().Error("Error building polygon",
 						"type", "relation", "id", rel.Object.ID, "error", err.Error())

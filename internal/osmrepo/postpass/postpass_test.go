@@ -112,9 +112,9 @@ func TestIterAddressNodesPagination(t *testing.T) {
 	repo := newTestRepository(t, srv.URL, func(c *Config) { c.PageSize = 2 })
 
 	var nodes []*osm.Node
-	for node, err := range repo.IterAddressNodes() {
+	for node, err := range repo.iterAddressNodes() {
 		if err != nil {
-			t.Fatalf("IterAddressNodes: %v", err)
+			t.Fatalf("iterAddressNodes: %v", err)
 		}
 		nodes = append(nodes, node)
 	}
@@ -216,7 +216,7 @@ func TestTimestampChangeBetweenPages(t *testing.T) {
 
 	var nodes int
 	var gotErr error
-	for node, err := range repo.IterAddressNodes() {
+	for node, err := range repo.iterAddressNodes() {
 		if err != nil {
 			gotErr = err
 			break
@@ -264,9 +264,9 @@ func TestRetryOnServerError(t *testing.T) {
 	})
 
 	var nodes int
-	for node, err := range repo.IterAddressNodes() {
+	for node, err := range repo.iterAddressNodes() {
 		if err != nil {
-			t.Fatalf("IterAddressNodes: %v", err)
+			t.Fatalf("iterAddressNodes: %v", err)
 		}
 		if node != nil {
 			nodes++
@@ -303,7 +303,7 @@ func TestBadRequestIsNotRetried(t *testing.T) {
 	})
 
 	var gotErr error
-	for _, err := range repo.IterAddressNodes() {
+	for _, err := range repo.iterAddressNodes() {
 		if err != nil {
 			gotErr = err
 			break
@@ -355,9 +355,9 @@ func TestRetryOnTooManyRequests(t *testing.T) {
 	})
 
 	var nodes int
-	for node, err := range repo.IterAddressNodes() {
+	for node, err := range repo.iterAddressNodes() {
 		if err != nil {
-			t.Fatalf("IterAddressNodes: %v", err)
+			t.Fatalf("iterAddressNodes: %v", err)
 		}
 		if node != nil {
 			nodes++
@@ -396,7 +396,7 @@ func TestMetadata(t *testing.T) {
 	defer srv.Close()
 
 	repo := newTestRepository(t, srv.URL, nil)
-	for range repo.IterAddressNodes() {
+	for range repo.iterAddressNodes() {
 		break
 	}
 
@@ -424,9 +424,9 @@ func TestEmptyTimestampIsIgnored(t *testing.T) {
 
 	repo := newTestRepository(t, srv.URL, nil)
 	var nodes int
-	for node, err := range repo.IterAddressNodes() {
+	for node, err := range repo.iterAddressNodes() {
 		if err != nil {
-			t.Fatalf("IterAddressNodes: %v", err)
+			t.Fatalf("iterAddressNodes: %v", err)
 		}
 		if node != nil {
 			nodes++

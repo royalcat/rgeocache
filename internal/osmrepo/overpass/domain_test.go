@@ -158,23 +158,18 @@ func collectDomain[T any](t *testing.T, seq iter.Seq2[T, error]) []T {
 	return out
 }
 
-// TestNativeDomainMatchesProjector pins the native Overpass projection to the
-// adapter's output: for the same responses and order, every domain stream
-// yields identical records.
-func TestNativeDomainMatchesProjector(t *testing.T) {
+// TestNativeDomainStreams pins the native Overpass projection against explicit
+// golden records: for the fixture responses, every domain stream yields the
+// expected records.
+func TestNativeDomainStreams(t *testing.T) {
 	srv, _ := serveDomainResponses(t, domainRows())
 	native := newTestRepository(t, srv.URL, func(c *Config) {
 		c.Locale = "ru"
 		c.ZoneSampleGrid = 1
 	})
-	adapted := osmrepo.NewProjector(native, "ru")
 
 	t.Run("address points", func(t *testing.T) {
 		got := collectDomain(t, native.IterAddressPoints())
-		want := collectDomain(t, adapted.IterAddressPoints())
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("native address points = %+v, want the adapter's %+v", got, want)
-		}
 		if len(got) != 1 {
 			t.Fatalf("address points = %d, want 1", len(got))
 		}
@@ -192,10 +187,6 @@ func TestNativeDomainMatchesProjector(t *testing.T) {
 
 	t.Run("way features", func(t *testing.T) {
 		got := collectDomain(t, native.IterWayFeatures())
-		want := collectDomain(t, adapted.IterWayFeatures())
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("native way features = %+v, want the adapter's %+v", got, want)
-		}
 		if len(got) != 2 {
 			t.Fatalf("way features = %d, want the road and the building", len(got))
 		}
@@ -232,10 +223,6 @@ func TestNativeDomainMatchesProjector(t *testing.T) {
 
 	t.Run("relation features", func(t *testing.T) {
 		got := collectDomain(t, native.IterRelationFeatures())
-		want := collectDomain(t, adapted.IterRelationFeatures())
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("native relation features = %+v, want the adapter's %+v", got, want)
-		}
 		if len(got) != 4 {
 			t.Fatalf("relation features = %d, want 4", len(got))
 		}
@@ -274,10 +261,6 @@ func TestNativeDomainMatchesProjector(t *testing.T) {
 
 	t.Run("zones", func(t *testing.T) {
 		got := collectDomain(t, native.IterZones())
-		want := collectDomain(t, adapted.IterZones())
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("native zones = %+v, want the adapter's %+v", got, want)
-		}
 		if len(got) != 2 {
 			t.Fatalf("zones = %d, want 2", len(got))
 		}
@@ -292,10 +275,6 @@ func TestNativeDomainMatchesProjector(t *testing.T) {
 
 	t.Run("translations", func(t *testing.T) {
 		got := collectDomain(t, native.IterTranslations())
-		want := collectDomain(t, adapted.IterTranslations())
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("native translations = %+v, want the adapter's %+v", got, want)
-		}
 		wantTranslations := []osmrepo.NameTranslation{
 			{Official: "Main Street", Localized: "Главная улица"},
 			{Official: "Route 1", Localized: "Маршрут 1"},
@@ -307,7 +286,7 @@ func TestNativeDomainMatchesProjector(t *testing.T) {
 }
 
 // TestNativeDomainScansRawStreamOnce guards the stream wrapping: one projected
-// stream opens exactly the raw stream it projects, never two.
+// stream opens exactly the source stream it projects, never two.
 func TestNativeDomainScansRawStreamOnce(t *testing.T) {
 	newRepo := func(t *testing.T) (*Repository, *domainScanLog) {
 		t.Helper()
@@ -382,10 +361,9 @@ func TestNativeDomainScansRawStreamOnce(t *testing.T) {
 	})
 }
 
-// TestNativeDomainReusesRawScanCaches pins that the projected relation, zone
-// and translation streams share the existing raw scan caches instead of
-// reissuing their global queries. Address nodes and ways have no scan cache in
-// the raw source, so they are not covered here.
+// TestNativeDomainReusesScanCaches pins that the relation, zone and translation
+// streams share their scan caches instead of reissuing their global queries.
+// Address nodes and ways have no scan cache, so they are not covered here.
 func TestNativeDomainReusesRawScanCaches(t *testing.T) {
 	srv, log := serveDomainResponses(t, domainRows())
 	repo := newTestRepository(t, srv.URL, func(c *Config) {
@@ -393,8 +371,8 @@ func TestNativeDomainReusesRawScanCaches(t *testing.T) {
 		c.ZoneSampleGrid = 1
 	})
 
-	// A raw call and two projected calls of the same scan issue it once.
-	collectDomain(t, repo.IterRelations())
+	// The classified scan and two domain calls of the same scan issue it once.
+	collectDomain(t, repo.iterRelations())
 	collectDomain(t, repo.IterRelationFeatures())
 	collectDomain(t, repo.IterRelationFeatures())
 	if got := log.get("geometry"); got != 1 {
@@ -415,15 +393,14 @@ func TestNativeDomainReusesRawScanCaches(t *testing.T) {
 	}
 }
 
-// TestNativeDomainInterfaces pins the interface split: the same concrete
-// repository is both the raw source and its own projected repository.
-func TestNativeDomainInterfaces(t *testing.T) {
+// TestNativeDomainInterface pins that the concrete source is the domain
+// repository directly, with no adapter in between.
+func TestNativeDomainInterface(t *testing.T) {
 	srv, _ := serveDomainResponses(t, domainRows())
 	repo := newTestRepository(t, srv.URL, nil)
 
-	var raw osmrepo.RawRepository = repo
 	var projected osmrepo.Repository = repo
-	if any(raw) != any(projected) {
-		t.Fatalf("raw %T and projected %T are different repositories", raw, projected)
+	if projected == nil {
+		t.Fatal("repository does not implement osmrepo.Repository")
 	}
 }

@@ -1,19 +1,13 @@
-// Package overpass implements both osmrepo.RawRepository and the projected
-// osmrepo.Repository on top of an Overpass API interpreter endpoint.
+// Package overpass implements the osmrepo.Repository domain streams on top of
+// an Overpass API interpreter endpoint.
 //
-// IterAddressNodes reads addressable nodes and IterWays reads the cached road
-// network plus addressable building ways. Both streams are classified with the
-// shared osmrepo rules before they are yielded, so the generator sees the same
-// object kinds it does from a PBF file. Ways are requested with out body geom,
-// so each one carries its ordered node ids and its coordinates; NodeCoords
-// therefore reports every id as missing.
-//
-// The projected streams (IterAddressPoints, IterWayFeatures and
-// IterRelationFeatures) apply the shared osmrepo projection helpers to those
-// raw streams, so generation does not need the adapter. IterZones and
-// IterTranslations are the raw streams; the projected interface uses them
-// directly. Overpass ways carry their own coordinates, so the generator
-// resolves no way node through the transitional NodeResolver.
+// The address-point stream reads addressable nodes and the way-feature stream
+// reads the cached road network plus addressable building ways. Both are
+// classified and projected with the shared osmrepo rules before a domain record
+// is yielded, so the generator sees the same records it does from a PBF file.
+// Ways are requested with out body geom, so each one carries its ordered node
+// ids and its coordinates; the source therefore does not implement
+// osmrepo.NodeResolver.
 //
 // The queries do not project the tag set in Overpass QL: they still ask for out
 // body, so a response carries the full tag set of every object and the records
@@ -23,15 +17,14 @@
 // tags alone. The translation stream already asks for out tags, which is all it
 // reads.
 //
-// IterRelations reads the boundary and multipolygon relations the generator
-// consumes (addressable buildings, industrial/quarry and protected areas).
-// Relation geometry is assembled from the member ways returned by way(r); each
-// assembled MultiPolygon is recorded before the relation is yielded, so
-// RelationPolygon can serve the native projected stream and any other raw
-// consumer. IterTranslations reads,
+// The relation-feature stream reads the boundary and multipolygon relations the
+// generator consumes (addressable buildings, industrial/quarry and protected
+// areas). Relation geometry is assembled from the member ways returned by
+// way(r); each assembled MultiPolygon is recorded before the relation is
+// yielded, so the projected feature can read it. The translation stream reads,
 // when Config.Locale is set, the associatedStreet and route relations that
 // carry name translations into osmrepo.NameTranslation pairs. The relation
-// scan is replayed on later IterRelations calls instead of reissuing the
+// scan is replayed on later relation-feature calls instead of reissuing the
 // geometry queries; the translation scan is cached separately because it is
 // global and expensive.
 //
@@ -85,7 +78,6 @@ import (
 	"time"
 
 	"github.com/paulmach/orb"
-	"github.com/paulmach/osm"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
@@ -170,9 +162,9 @@ type Config struct {
 	Logger *slog.Logger
 }
 
-// Repository implements the raw and projected osmrepo interfaces backed by an
-// Overpass endpoint. It is safe for concurrent use: the generator reads address
-// nodes and ways at the same time.
+// Repository implements osmrepo.Repository backed by an Overpass endpoint. It
+// is safe for concurrent use: the generator reads address points and way
+// features at the same time.
 type Repository struct {
 	url          string
 	headers      map[string]string
@@ -205,11 +197,11 @@ type Repository struct {
 	planCounts map[string]tileCount
 
 	// The relation scan and the translation scan are expensive and global, so
-	// each runs once and is replayed: the generator calls IterRelations for
-	// the fill-cache pass and again for the parse pass, and may call
+	// each runs once and is replayed: the generator calls the relation-feature
+	// stream for the fill-cache pass and again for the parse pass, and may call
 	// IterTranslations once.
 	relOnce   sync.Once
-	relList   []osmrepo.Relation
+	relList   []classifiedRelation
 	relErr    error
 	transOnce sync.Once
 	transList []osmrepo.NameTranslation
@@ -344,19 +336,9 @@ func validateBBox(b orb.Bound) error {
 // Stats reports no coordinate cache: Overpass ways carry their coordinates.
 func (r *Repository) Stats() osmrepo.CoordCacheStats { return osmrepo.CoordCacheStats{} }
 
-// NodeCoords implements osmrepo.RawRepository. Overpass ways carry their node
-// coordinates, so the generator never needs a separate lookup; every id is
-// reported as missing.
-func (r *Repository) NodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) error {
-	for i := range ids {
-		dst[i] = osmrepo.NodeCoord{}
-	}
-	return nil
-}
-
-// Metadata implements osmrepo.RawRepository. The date is parsed from the first
-// osm3s.timestamp_osm_base seen, when it is RFC3339. An unparseable timestamp
-// still pins the run but leaves DateCreated zero.
+// Metadata reports the date parsed from the first osm3s.timestamp_osm_base
+// seen, when it is RFC3339. An unparseable timestamp still pins the run but
+// leaves DateCreated zero.
 func (r *Repository) Metadata() osmrepo.Metadata {
 	r.mu.Lock()
 	ts := r.timestamp

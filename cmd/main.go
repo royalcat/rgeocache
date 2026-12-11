@@ -480,11 +480,10 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 		}
 	}
 
-	rawRepo, err := openSourceRepository(plan, cmd, progressTracker)
+	repo, err := openSourceRepository(plan, cmd, progressTracker)
 	if err != nil {
 		return err
 	}
-	repo := projectedRepository(rawRepo, plan.Locale)
 	defer func() { _ = repo.Close() }()
 
 	cacheFormat := cmd.String("cache-format")

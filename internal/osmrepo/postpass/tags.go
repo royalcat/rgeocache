@@ -10,7 +10,7 @@ import "strings"
 // definition of that projection; add a key here when the classifier or a
 // projection helper starts reading it.
 
-// addressTagKeys is the tag key list of IterAddressNodes: the classification
+// addressTagKeys is the tag key list of iterAddressNodes: the classification
 // requires building, addr:housenumber and addr:street; the projection reads
 // the names and the address parts.
 func (r *Repository) addressTagKeys() []string {

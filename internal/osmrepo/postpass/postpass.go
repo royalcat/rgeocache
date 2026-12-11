@@ -1,30 +1,26 @@
-// Package postpass implements both osmrepo.RawRepository and the projected
-// osmrepo.Repository on top of a Postpass (https://postpass.geofabrik.de) SQL
-// endpoint.
+// Package postpass implements the osmrepo.Repository domain streams on top of a
+// Postpass (https://postpass.geofabrik.de) SQL endpoint.
 //
-// IterAddressNodes reads postpass_point. IterWays merges postpass_line and
-// postpass_polygon, so every way carries the generator's exact OSM node ids and
-// coordinates. IterRelations reads the building and area relations the
-// generator consumes from postpass_polygon and records each polygon for
-// RelationPolygon, so relation geometry never has to be assembled from member
-// ways. IterTranslations reads name-translation relations from
-// planet_osm_rels when Config.Locale is set. IterZones reads admin and place
-// zone relations with their unclipped polygons. Because ways carry their
-// coordinates, NodeCoords reports every node as missing; the generator never
-// needs it.
+// The address-point stream reads postpass_point. Way features merge
+// postpass_line and postpass_polygon, so every way carries the generator's exact
+// OSM node ids and coordinates. Relation features read the building and area
+// relations the generator consumes from postpass_polygon and record each
+// polygon once, so relation geometry never has to be assembled from member
+// ways. The translation stream reads name-translation relations from
+// planet_osm_rels when Config.Locale is set. Zones read admin and place zone
+// relations with their unclipped polygons. Because ways carry their coordinates,
+// the source does not implement osmrepo.NodeResolver; the generator never needs
+// it.
 //
-// Every stream is classified with the shared osmrepo rules before it is
-// yielded, so the generator sees the same way and relation kinds as it does
-// from a PBF file. The projected domain streams (IterAddressPoints,
-// IterWayFeatures, IterRelationFeatures) apply the shared osmrepo projection
-// helpers to the same raw streams, so generation does not need the adapter.
+// Every stream is classified with the shared osmrepo rules and projected with
+// the shared projection helpers before a domain record is yielded, so the
+// generator sees the same records it does from a PBF file.
 //
 // The queries return a projected tags object instead of the full tags column:
 // only the keys the classification and the projections read are selected (see
 // tags.go), so responses stay small. The only tags restored client-side are the
 // relation type, which Postpass reads into a flex variable and therefore does
-// not store, and no others; a consumer of the raw interface sees the projected
-// tag set, not the full OSM tags.
+// not store, and no others.
 //
 // Postpass runs osm2pgsql flex, which reads the relation type into a variable,
 // so the tags stored in postpass_polygon do not contain a type tag. The table
@@ -58,7 +54,6 @@ import (
 	"time"
 
 	"github.com/paulmach/orb"
-	"github.com/paulmach/osm"
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
@@ -108,7 +103,7 @@ type Config struct {
 	Logger *slog.Logger
 }
 
-// Repository is an osmrepo.RawRepository backed by a Postpass SQL endpoint.
+// Repository is an osmrepo.Repository backed by a Postpass SQL endpoint.
 type Repository struct {
 	url        string
 	bbox       orb.Bound
@@ -137,8 +132,8 @@ type Repository struct {
 	planCounts map[string]tileCount
 
 	// polys holds the geometry of the relations yielded by the current
-	// IterRelations call. Workers resolve it through RelationPolygon, possibly
-	// while the iterator's coroutine is still fetching pages.
+	// relation-feature stream. The stream reads it through relationPolygon,
+	// possibly while the iterator's coroutine is still fetching pages.
 	polysMu sync.RWMutex
 	polys   map[int64]orb.MultiPolygon
 }
@@ -232,16 +227,6 @@ func validateBBox(b orb.Bound) error {
 	return nil
 }
 
-// NodeCoords implements osmrepo.RawRepository. Postpass ways carry their node
-// coordinates, so the generator never needs a separate lookup; every id is
-// reported as missing.
-func (r *Repository) NodeCoords(ids []osm.NodeID, dst []osmrepo.NodeCoord) error {
-	for i := range ids {
-		dst[i] = osmrepo.NodeCoord{}
-	}
-	return nil
-}
-
 // Stats reports no coordinate cache: Postpass serves coordinates with its ways.
 func (r *Repository) Stats() osmrepo.CoordCacheStats { return osmrepo.CoordCacheStats{} }
 
@@ -251,8 +236,8 @@ func (r *Repository) Close() error {
 	return nil
 }
 
-// Metadata implements osmrepo.RawRepository. The timestamp is the first
-// replication timestamp seen, parsed as RFC3339 when possible.
+// Metadata reports the first replication timestamp seen, parsed as RFC3339 when
+// possible.
 func (r *Repository) Metadata() osmrepo.Metadata {
 	r.mu.Lock()
 	ts := r.timestamp

@@ -8,20 +8,21 @@ import (
 	"github.com/royalcat/rgeocache/internal/osmrepo"
 )
 
-// Repository implements the projected osmrepo.Repository natively: it applies
-// the same classification and projection rules as osmrepo.Projector directly to
-// the database streams, so generation does not need the adapter. The raw
-// methods stay for --plan-tiles and for sources that still go through the
-// adapter (Postpass, Overpass).
+// Repository implements the osmrepo.Repository domain streams natively: it
+// applies the shared classification and projection rules directly to the
+// database streams, so generation never materializes a raw object stream.
+//
+// A PBF way may only name its nodes, so the repository also implements
+// osmrepo.NodeResolver for the generator's parallel coordinate resolution.
 var (
 	_ osmrepo.Repository   = (*Repository)(nil)
 	_ osmrepo.NodeResolver = (*Repository)(nil)
 )
 
-// IterAddressPoints projects the raw address-node stream into address points.
+// IterAddressPoints projects the address-node stream into address points.
 func (r *Repository) IterAddressPoints() iter.Seq2[osmrepo.AddressPoint, error] {
 	return func(yield func(osmrepo.AddressPoint, error) bool) {
-		for node, err := range r.IterAddressNodes() {
+		for node, err := range r.iterAddressNodes() {
 			if err != nil {
 				yield(osmrepo.AddressPoint{}, err)
 				return
@@ -36,11 +37,11 @@ func (r *Repository) IterAddressPoints() iter.Seq2[osmrepo.AddressPoint, error] 
 	}
 }
 
-// IterWayFeatures projects the raw classified way stream once into road and
+// IterWayFeatures projects the classified way stream once into road and
 // building features, in way id order.
 func (r *Repository) IterWayFeatures() iter.Seq2[osmrepo.WayFeature, error] {
 	return func(yield func(osmrepo.WayFeature, error) bool) {
-		for way, err := range r.IterWays() {
+		for way, err := range r.iterWays() {
 			if err != nil {
 				yield(osmrepo.WayFeature{}, err)
 				return
@@ -63,21 +64,20 @@ func (r *Repository) IterWayFeatures() iter.Seq2[osmrepo.WayFeature, error] {
 	}
 }
 
-// IterRelationFeatures projects the raw classified geometry relations once into
+// IterRelationFeatures projects the classified geometry relations once into
 // relation features, in relation id order. The polygon is assembled once and
 // shared by the building and area records; a zone-only relation carries neither
 // pointer but is still yielded so the generator keeps the same seen and
 // duplicate counts.
 //
-// Assembly runs in this single-threaded iterator, exactly where the Projector
-// did it before the native stream: on the London extract 86 geometry relations
-// take ~0.3 s, dominated by the lazy block decode GetWay needs for member ways,
-// not by the ring assembly. Moving it into the generator's relation workers
-// would change the projected contract (features currently carry their assembled
-// polygon) and is therefore a separate step.
+// Assembly runs in this single-threaded iterator: on the London extract 86
+// geometry relations take ~0.3 s, dominated by the lazy block decode GetWay
+// needs for member ways, not by the ring assembly. Moving it into the
+// generator's relation workers would change the projected contract (features
+// currently carry their assembled polygon) and is therefore a separate step.
 func (r *Repository) IterRelationFeatures() iter.Seq2[osmrepo.RelationFeature, error] {
 	return func(yield func(osmrepo.RelationFeature, error) bool) {
-		for rel, err := range r.IterRelations() {
+		for rel, err := range r.iterRelations() {
 			if err != nil {
 				yield(osmrepo.RelationFeature{}, err)
 				return
@@ -102,7 +102,7 @@ func (r *Repository) IterRelationFeatures() iter.Seq2[osmrepo.RelationFeature, e
 			// multipolygon, so a boundary building needs no geometry at all.
 			var poly orb.MultiPolygon
 			if hasArea || rel.Object.Tags.Find("type") == "multipolygon" {
-				poly, err = r.RelationPolygon(rel.Object)
+				poly, err = r.relationPolygon(rel.Object)
 				if err != nil {
 					slog.Default().Error("Error building polygon",
 						"type", "relation", "id", rel.Object.ID, "error", err.Error())
@@ -117,6 +117,73 @@ func (r *Repository) IterRelationFeatures() iter.Seq2[osmrepo.RelationFeature, e
 				feature.Area = osmrepo.ProjectArea(rel.Object, poly, r.locale)
 			}
 			if !yield(feature, nil) {
+				return
+			}
+		}
+	}
+}
+
+// IterZones yields the boundary and place zones of the database, in relation id
+// order, with their polygons assembled from the member ways. A zone whose
+// polygon cannot be assembled is logged and skipped.
+func (r *Repository) IterZones() iter.Seq2[osmrepo.Zone, error] {
+	return func(yield func(osmrepo.Zone, error) bool) {
+		for rel, err := range r.db.IterRelations() {
+			if err != nil {
+				yield(osmrepo.Zone{}, err)
+				return
+			}
+			if rel == nil {
+				continue
+			}
+			kind, ok := osmrepo.ClassifyZone(rel.Tags)
+			if !ok {
+				continue
+			}
+			poly, err := r.relationPolygon(rel)
+			if err != nil {
+				slog.Default().Warn("skipping zone with unusable geometry",
+					"id", rel.ID, "name", rel.Tags.Find("name"), "error", err)
+				continue
+			}
+			if !yield(osmrepo.Zone{
+				ID:      int64(rel.ID),
+				Kind:    kind,
+				Names:   osmrepo.LocalizedNamesFromTags(rel.Tags, "name", r.locale),
+				Polygon: poly,
+			}, nil) {
+				return
+			}
+		}
+	}
+}
+
+// IterTranslations yields the name translations carried by associatedStreet
+// and route relations, in relation id order. An empty locale yields an empty
+// stream without scanning the database.
+func (r *Repository) IterTranslations() iter.Seq2[osmrepo.NameTranslation, error] {
+	return func(yield func(osmrepo.NameTranslation, error) bool) {
+		if r.locale == "" {
+			return
+		}
+		for rel, err := range r.db.IterRelations() {
+			if err != nil {
+				yield(osmrepo.NameTranslation{}, err)
+				return
+			}
+			if rel == nil {
+				continue
+			}
+			switch rel.Tags.Find("type") {
+			case "associatedStreet", "route":
+			default:
+				continue
+			}
+			translation, ok := osmrepo.LocalizedPair(rel.Tags, r.locale)
+			if !ok {
+				continue
+			}
+			if !yield(translation, nil) {
 				return
 			}
 		}
