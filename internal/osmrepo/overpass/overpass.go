@@ -1,5 +1,5 @@
-// Package overpass implements osmrepo.RawRepository on top of an Overpass API
-// interpreter endpoint.
+// Package overpass implements both osmrepo.RawRepository and the projected
+// osmrepo.Repository on top of an Overpass API interpreter endpoint.
 //
 // IterAddressNodes reads addressable nodes and IterWays reads the cached road
 // network plus addressable building ways. Both streams are classified with the
@@ -8,11 +8,27 @@
 // so each one carries its ordered node ids and its coordinates; NodeCoords
 // therefore reports every id as missing.
 //
+// The projected streams (IterAddressPoints, IterWayFeatures and
+// IterRelationFeatures) apply the shared osmrepo projection helpers to those
+// raw streams, so generation does not need the adapter. IterZones and
+// IterTranslations are the raw streams; the projected interface uses them
+// directly. Overpass ways carry their own coordinates, so the generator
+// resolves no way node through the transitional NodeResolver.
+//
+// The queries do not project the tag set in Overpass QL: they still ask for out
+// body, so a response carries the full tag set of every object and the records
+// are projected in memory from those tags. A node's out body is what carries
+// its location (out tags would drop it), and ways need out body geom for their
+// geometry, so no geometry-bearing stream can shrink its payload by selecting
+// tags alone. The translation stream already asks for out tags, which is all it
+// reads.
+//
 // IterRelations reads the boundary and multipolygon relations the generator
 // consumes (addressable buildings, industrial/quarry and protected areas).
 // Relation geometry is assembled from the member ways returned by way(r); each
 // assembled MultiPolygon is recorded before the relation is yielded, so
-// RelationPolygon can serve the generator's workers. IterTranslations reads,
+// RelationPolygon can serve the native projected stream and any other raw
+// consumer. IterTranslations reads,
 // when Config.Locale is set, the associatedStreet and route relations that
 // carry name translations into osmrepo.NameTranslation pairs. The relation
 // scan is replayed on later IterRelations calls instead of reissuing the
@@ -154,9 +170,9 @@ type Config struct {
 	Logger *slog.Logger
 }
 
-// Repository is an osmrepo.RawRepository backed by an Overpass endpoint. It is
-// safe for concurrent use: the generator reads address nodes and ways at the
-// same time.
+// Repository implements the raw and projected osmrepo interfaces backed by an
+// Overpass endpoint. It is safe for concurrent use: the generator reads address
+// nodes and ways at the same time.
 type Repository struct {
 	url          string
 	headers      map[string]string
@@ -211,8 +227,6 @@ type Repository struct {
 	polysMu sync.RWMutex
 	polys   map[int64]orb.MultiPolygon
 }
-
-var _ osmrepo.RawRepository = (*Repository)(nil)
 
 // response is the Overpass JSON envelope. Elements stay raw so each one is
 // decoded according to its type.

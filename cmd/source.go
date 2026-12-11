@@ -143,9 +143,9 @@ func openSourceRepository(plan sourcePlan, cmd *cli.Command, tracker *progress.T
 }
 
 // projectedRepository returns raw itself when the source natively implements
-// the projected osmrepo.Repository (PBF and Postpass do) and otherwise wraps it
-// in a Projector (Overpass). The returned repository owns raw's lifetime:
-// closing it closes the source exactly once.
+// the projected osmrepo.Repository (the PBF, Postpass and Overpass sources do)
+// and otherwise wraps it in a Projector. The returned repository owns raw's
+// lifetime: closing it closes the source exactly once.
 func projectedRepository(raw osmrepo.RawRepository, locale string) osmrepo.Repository {
 	if projected, ok := raw.(osmrepo.Repository); ok {
 		return projected

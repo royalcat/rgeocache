@@ -138,9 +138,9 @@ func TestProjectedRepositoryUsesNativePostpass(t *testing.T) {
 	}
 }
 
-// TestProjectedRepositoryWrapsOverpass checks that Overpass, which only
-// implements the raw interface, still gets the adapter.
-func TestProjectedRepositoryWrapsOverpass(t *testing.T) {
+// TestProjectedRepositoryUsesNativeOverpass checks that Overpass is used as its
+// own projected repository: generation does not go through the adapter.
+func TestProjectedRepositoryUsesNativeOverpass(t *testing.T) {
 	raw, err := overpass.New(overpass.Config{
 		URL:  "http://example.test/api",
 		BBox: orb.Bound{Min: orb.Point{-1, -1}, Max: orb.Point{1, 1}},
@@ -151,11 +151,12 @@ func TestProjectedRepositoryWrapsOverpass(t *testing.T) {
 	t.Cleanup(func() { _ = raw.Close() })
 
 	repo := projectedRepository(raw, "ru")
-	if _, ok := repo.(*osmrepo.Projector); !ok {
-		t.Fatalf("projected repository is %T, want a *osmrepo.Projector", repo)
+	native, ok := repo.(*overpass.Repository)
+	if !ok {
+		t.Fatalf("projected repository is %T, want the native *overpass.Repository", repo)
 	}
-	if err := repo.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	if native != raw {
+		t.Fatal("projected repository is a different Overpass repository")
 	}
 }
 

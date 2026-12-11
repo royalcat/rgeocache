@@ -105,6 +105,10 @@ func samplePoints(b orb.Bound, n int) []orb.Point {
 	return points
 }
 
+// The stream queries below ask for out body or out body geom: the tag set is not
+// projected in Overpass QL, so full tags cross the wire and the shared osmrepo
+// projections run in memory. See the package documentation.
+
 // addressNodesQuery selects the addressable nodes inside the bbox.
 func (r *Repository) addressNodesQuery() string {
 	return r.queryPrefix() +

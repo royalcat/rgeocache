@@ -8,8 +8,8 @@
 // only the objects the generator consumes, tagged with their kind. Repository is
 // the projected stream the generator consumes: typed address points, roads,
 // buildings and areas with their names already split into official and
-// localized forms. The PBF and Postpass sources implement both natively;
-// Projector adapts a raw-only source (Overpass) to the projected interface.
+// localized forms. The PBF, Postpass and Overpass sources implement both
+// natively; Projector adapts a source that only implements the raw interface.
 package osmrepo
 
 import (
@@ -58,9 +58,9 @@ type Repository interface {
 }
 
 // NodeResolver resolves locations for the way nodes a projected stream leaves
-// unresolved. It is transitional: the raw adapter forwards it to the raw
-// repository, and native projected sources will eventually carry every
-// coordinate themselves.
+// unresolved. It is transitional: the PBF source resolves them through it,
+// Postpass and Overpass ways carry every coordinate themselves, and the raw
+// adapter forwards it to the raw repository.
 type NodeResolver interface {
 	// NodeCoords resolves the locations of ids into dst. dst must have room
 	// for every id. A missing node has Found == false and is not an error by
@@ -69,9 +69,9 @@ type NodeResolver interface {
 }
 
 // RawRepository is the source-native classified OSM stream. The PBF, Postpass
-// and Overpass sources implement it directly. The PBF and Postpass repositories
-// also implement the projected Repository natively; Overpass still goes through
-// Projector.
+// and Overpass sources implement it directly, and each also implements the
+// projected Repository natively; Projector remains for a source that only
+// implements this raw interface.
 type RawRepository interface {
 	// IterAddressNodes yields nodes that classify as address buildings, in
 	// source order.
