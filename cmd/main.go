@@ -484,7 +484,7 @@ func generate(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	repo := osmrepo.NewProjector(rawRepo, plan.Locale)
+	repo := projectedRepository(rawRepo, plan.Locale)
 	defer func() { _ = repo.Close() }()
 
 	cacheFormat := cmd.String("cache-format")

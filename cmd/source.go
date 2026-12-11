@@ -139,18 +139,36 @@ func openSourceRepository(plan sourcePlan, cmd *cli.Command, tracker *progress.T
 	}
 	openStage.Done()
 
-	return &mappedRepository{RawRepository: pbf.New(osmdb, pbf.WithLocale(plan.Locale)), files: files}, nil
+	return &mappedRepository{Repository: pbf.New(osmdb, pbf.WithLocale(plan.Locale)), files: files}, nil
 }
 
-// mappedRepository closes the mmap files behind a PBF repository.
+// projectedRepository returns raw itself when the source natively implements
+// the projected osmrepo.Repository (PBF does) and otherwise wraps it in a
+// Projector (Postpass, Overpass). The returned repository owns raw's lifetime:
+// closing it closes the source exactly once.
+func projectedRepository(raw osmrepo.RawRepository, locale string) osmrepo.Repository {
+	if projected, ok := raw.(osmrepo.Repository); ok {
+		return projected
+	}
+	return osmrepo.NewProjector(raw, locale)
+}
+
+// mappedRepository closes the mmap files behind a PBF repository. It exposes
+// both the raw interface used by tile planning and the projected interface
+// used by generation; the embedded PBF repository implements both.
 type mappedRepository struct {
-	osmrepo.RawRepository
+	*pbf.Repository
 	files []io.Closer
 }
 
+var (
+	_ osmrepo.RawRepository = (*mappedRepository)(nil)
+	_ osmrepo.Repository    = (*mappedRepository)(nil)
+)
+
 // Close closes the database first: it may still read through the mappings.
 func (r *mappedRepository) Close() error {
-	err := r.RawRepository.Close()
+	err := r.Repository.Close()
 	for _, f := range r.files {
 		if cerr := f.Close(); cerr != nil && err == nil {
 			err = cerr

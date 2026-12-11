@@ -1,4 +1,5 @@
-// Package pbf adapts the osmpbfdb reader to osmrepo.RawRepository.
+// Package pbf adapts the osmpbfdb reader to osmrepo.RawRepository and to the
+// projected osmrepo.Repository, which it implements natively.
 package pbf
 
 import (

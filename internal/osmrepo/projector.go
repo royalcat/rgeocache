@@ -12,6 +12,9 @@ import (
 // the generator consumes. It reads each raw stream exactly once and projects
 // the objects on the fly; the generator's merge supplies the concurrency
 // between address points and way features.
+//
+// The projection functions live in projection.go, shared with sources that
+// yield the projected records natively.
 type Projector struct {
 	raw    RawRepository
 	locale string
@@ -41,22 +44,10 @@ func (p *Projector) IterAddressPoints() iter.Seq2[AddressPoint, error] {
 			if node == nil {
 				continue
 			}
-			if !yield(p.projectAddressNode(node), nil) {
+			if !yield(ProjectAddressPoint(node, p.locale), nil) {
 				return
 			}
 		}
-	}
-}
-
-// projectAddressNode projects one raw address node.
-func (p *Projector) projectAddressNode(node *osm.Node) AddressPoint {
-	return AddressPoint{
-		Lon:         node.Lon,
-		Lat:         node.Lat,
-		Name:        LocalizedNamesFromTags(node.Tags, "name", p.locale),
-		Street:      LocalizedNamesFromTags(node.Tags, "addr:street", p.locale),
-		HouseNumber: node.Tags.Find("addr:housenumber"),
-		City:        LocalizedNamesFromTags(node.Tags, "addr:city", p.locale),
 	}
 }
 
@@ -77,66 +68,15 @@ func (p *Projector) IterWayFeatures() iter.Seq2[WayFeature, error] {
 			feature := WayFeature{ID: int64(way.Object.ID)}
 			switch way.Kind {
 			case WayRoad:
-				feature.Road = p.projectRoad(way.Object)
+				feature.Road = ProjectRoad(way.Object, p.locale)
 			case WayBuilding:
-				feature.Building = p.projectWayBuilding(way.Object)
+				feature.Building = ProjectWayBuilding(way.Object, p.locale)
 			}
 			if !yield(feature, nil) {
 				return
 			}
 		}
 	}
-}
-
-// projectRoad projects one raw road way.
-func (p *Projector) projectRoad(way *osm.Way) *Road {
-	class, ok := HighwayClass(way.Tags)
-	if !ok {
-		return nil
-	}
-	return &Road{
-		ID:     int64(way.ID),
-		Nodes:  projectRoadNodes(way.Nodes),
-		Ref:    way.Tags.Find("ref"),
-		Name:   LocalizedNamesFromTags(way.Tags, "name", p.locale),
-		Street: LocalizedNamesFromTags(way.Tags, "addr:street", p.locale),
-		City:   LocalizedNamesFromTags(way.Tags, "addr:city", p.locale),
-		Class:  class,
-		Oneway: OnewayDirection(way.Tags),
-	}
-}
-
-// projectWayBuilding projects one raw way building. The ring is not assembled
-// here: its node coordinates may still need the transitional NodeResolver.
-func (p *Projector) projectWayBuilding(way *osm.Way) *Building {
-	return &Building{
-		ID:          int64(way.ID),
-		WayNodes:    projectRoadNodes(way.Nodes),
-		Name:        LocalizedNamesFromTags(way.Tags, "name", p.locale),
-		Street:      LocalizedNamesFromTags(way.Tags, "addr:street", p.locale),
-		HouseNumber: way.Tags.Find("addr:housenumber"),
-		City:        LocalizedNamesFromTags(way.Tags, "addr:city", p.locale),
-	}
-}
-
-// projectRoadNodes copies way nodes into the domain record. Nodes that already
-// carry coordinates are marked found; the rest keep their id for the
-// generator's transitional resolver.
-func projectRoadNodes(nodes osm.WayNodes) []RoadNode {
-	if len(nodes) == 0 {
-		return nil
-	}
-	out := make([]RoadNode, len(nodes))
-	for i, node := range nodes {
-		projected := RoadNode{ID: node.ID}
-		if node.Lat != 0 && node.Lon != 0 {
-			projected.Lon = node.Lon
-			projected.Lat = node.Lat
-			projected.Found = true
-		}
-		out[i] = projected
-	}
-	return out
 }
 
 // IterRelationFeatures projects the raw geometry relations. The relation
@@ -179,46 +119,15 @@ func (p *Projector) IterRelationFeatures() iter.Seq2[RelationFeature, error] {
 			}
 
 			if hasBuilding {
-				feature.Building = p.projectRelationBuilding(rel.Object, poly)
+				feature.Building = ProjectRelationBuilding(rel.Object, poly, p.locale)
 			}
 			if hasArea {
-				feature.Area = p.projectArea(rel.Object, poly)
+				feature.Area = ProjectArea(rel.Object, poly, p.locale)
 			}
 			if !yield(feature, nil) {
 				return
 			}
 		}
-	}
-}
-
-// projectRelationBuilding projects one raw building relation. The generator's
-// relation-building path only produced points for multipolygon relations; a
-// boundary relation with address tags classifies as a building in the source
-// but carries no polygon here, so it produces no points.
-func (p *Projector) projectRelationBuilding(rel *osm.Relation, poly orb.MultiPolygon) *Building {
-	building := &Building{
-		ID:          int64(rel.ID),
-		Name:        LocalizedNamesFromTags(rel.Tags, "name", p.locale),
-		Street:      LocalizedNamesFromTags(rel.Tags, "addr:street", p.locale),
-		HouseNumber: rel.Tags.Find("addr:housenumber"),
-		City:        LocalizedNamesFromTags(rel.Tags, "addr:city", p.locale),
-	}
-	if rel.Tags.Find("type") == "multipolygon" {
-		building.Polygon = poly
-	}
-	return building
-}
-
-// projectArea projects one raw fillable area relation. A polygon that could not
-// be assembled stays nil; the generator then produces no area points, matching
-// the source's per-object skip.
-func (p *Projector) projectArea(rel *osm.Relation, poly orb.MultiPolygon) *Area {
-	return &Area{
-		ID:      int64(rel.ID),
-		Kind:    AreaKindFromTags(rel.Tags),
-		Polygon: poly,
-		Name:    LocalizedNamesFromTags(rel.Tags, "name", p.locale),
-		City:    LocalizedNamesFromTags(rel.Tags, "addr:city", p.locale),
 	}
 }
 
