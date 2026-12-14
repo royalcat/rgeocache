@@ -25,6 +25,26 @@ import (
 type Repository struct {
 	db     osmpbfdb.OsmDB
 	locale string
+
+	// relationOnce builds the classified relation index: one database scan
+	// serves IterTranslations, IterZones and IterRelationFeatures, and records
+	// the member way ids relation geometry needs.
+	relationOnce sync.Once
+	relationErr  error
+	zones        []indexedZone
+	features     []classifiedRelation
+	translations []osmrepo.NameTranslation
+	memberWays   map[osm.WayID]struct{}
+
+	// wayCache keeps the relation member ways already seen by IterWayFeatures,
+	// so relation polygon assembly does not have to decode their blocks again.
+	wayMu    sync.Mutex
+	wayCache map[osm.WayID]*osm.Way
+
+	// polyCache shares an assembled polygon between the zone pass and the
+	// relation-feature pass for relations that play both roles.
+	polyMu    sync.Mutex
+	polyCache map[osm.RelationID]orb.MultiPolygon
 }
 
 // Option configures a PBF repository.
@@ -89,6 +109,9 @@ func (r *Repository) iterWays() iter.Seq2[classifiedWay, error] {
 			if way == nil {
 				continue
 			}
+			// Cache every relation member way, including boundary/outline
+			// ways that do not classify into a generated feature.
+			r.cacheMemberWay(way)
 			kind, ok := osmrepo.ClassifyWay(way.Tags)
 			if !ok {
 				continue
@@ -122,24 +145,6 @@ func (r *Repository) iterRelations() iter.Seq2[classifiedRelation, error] {
 			}
 		}
 	}
-}
-
-// wayGetterFunc adapts the private getWay method to osmrepo.WayGetter.
-type wayGetterFunc func(id osm.WayID) (*osm.Way, error)
-
-func (f wayGetterFunc) GetWay(id osm.WayID) (*osm.Way, error) { return f(id) }
-
-// relationPolygon assembles the geometry of a relation from its member ways.
-func (r *Repository) relationPolygon(rel *osm.Relation) (orb.MultiPolygon, error) {
-	if rel == nil {
-		return nil, osmrepo.ErrNotFound
-	}
-	return osmrepo.BuildPolygon(rel.Members, wayGetterFunc(r.getWay), r)
-}
-
-// getWay looks a member way up for relation geometry assembly.
-func (r *Repository) getWay(id osm.WayID) (*osm.Way, error) {
-	return r.db.GetWay(id)
 }
 
 // coordScratchPool holds the osmpbfdb-typed destination buffers that NodeCoords

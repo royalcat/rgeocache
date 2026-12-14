@@ -26,6 +26,7 @@ type domainDB struct {
 	nodeCalls     int
 	wayCalls      int
 	relationCalls int
+	wayGetCalls   int
 }
 
 func (d *domainDB) GetNode(id osm.NodeID) (*osm.Node, error) {
@@ -38,6 +39,7 @@ func (d *domainDB) GetNode(id osm.NodeID) (*osm.Node, error) {
 }
 
 func (d *domainDB) GetWay(id osm.WayID) (*osm.Way, error) {
+	d.wayGetCalls++
 	way, ok := d.waysByID[id]
 	if !ok {
 		return nil, osmrepo.ErrNotFound
@@ -151,6 +153,8 @@ func newDomainDB() *domainDB {
 			nil,
 		},
 		ways: []*osm.Way{
+			outer,
+			inner,
 			{
 				ID: 10,
 				Tags: tags(
@@ -400,8 +404,8 @@ func TestNativeDomainScansRawStreamOnce(t *testing.T) {
 		db := newDomainDB()
 		repo := New(db)
 		collect(t, repo.IterWayFeatures())
-		if db.nodeCalls != 0 || db.wayCalls != 1 || db.relationCalls != 0 {
-			t.Fatalf("scans = nodes %d, ways %d, relations %d; want 0, 1, 0",
+		if db.nodeCalls != 0 || db.wayCalls != 1 || db.relationCalls != 1 {
+			t.Fatalf("scans = nodes %d, ways %d, relations %d; want 0, 1, 1 (the relation index)",
 				db.nodeCalls, db.wayCalls, db.relationCalls)
 		}
 	})
@@ -415,6 +419,77 @@ func TestNativeDomainScansRawStreamOnce(t *testing.T) {
 				db.nodeCalls, db.wayCalls, db.relationCalls)
 		}
 	})
+}
+
+// TestRelationIndexScansOnce verifies that the translation, zone and relation
+// feature streams share one classified relation index instead of scanning the
+// database once per stream.
+func TestRelationIndexScansOnce(t *testing.T) {
+	db := newDomainDB()
+	repo := New(db, WithLocale("ru"))
+
+	collect(t, repo.IterTranslations())
+	collect(t, repo.IterZones())
+	collect(t, repo.IterRelationFeatures())
+
+	if db.relationCalls != 1 {
+		t.Fatalf("relation scans = %d, want 1", db.relationCalls)
+	}
+}
+
+// TestWayCacheFeedsRelationPolygons verifies that member ways already read by
+// IterWayFeatures are reused by relation polygon assembly. The only remaining
+// lookup in the fixture is relation 22's missing member way 404.
+func TestWayCacheFeedsRelationPolygons(t *testing.T) {
+	db := newDomainDB()
+	repo := New(db)
+
+	collect(t, repo.IterWayFeatures())
+	before := db.wayGetCalls
+	collect(t, repo.IterRelationFeatures())
+
+	if got := db.wayGetCalls - before; got != 1 {
+		t.Fatalf("relation assembly GetWay calls = %d, want 1 (the missing member way)", got)
+	}
+}
+
+// TestPolygonCacheReusesZonePolygon verifies that a relation that is both a
+// zone and an addressable building is assembled once and reused by the
+// relation-feature pass.
+func TestPolygonCacheReusesZonePolygon(t *testing.T) {
+	outer := closedRing(100, 10, 10, 11, 11)
+	db := &domainDB{
+		relations: []*osm.Relation{{
+			ID: 1,
+			Tags: tags(
+				"type", "multipolygon",
+				"admin_level", "4",
+				"building", "yes",
+				"addr:housenumber", "1",
+				"addr:street", "Main Street",
+				"name", "Both",
+			),
+			Members: osm.Members{{Type: osm.TypeWay, Ref: 100, Role: "outer"}},
+		}},
+		waysByID: map[osm.WayID]*osm.Way{100: outer},
+	}
+	repo := New(db)
+
+	zones := collect(t, repo.IterZones())
+	if len(zones) != 1 {
+		t.Fatalf("zones = %d, want 1", len(zones))
+	}
+	if db.wayGetCalls != 1 {
+		t.Fatalf("zone assembly GetWay calls = %d, want 1", db.wayGetCalls)
+	}
+
+	features := collect(t, repo.IterRelationFeatures())
+	if len(features) != 1 || features[0].Building == nil || features[0].Building.Polygon == nil {
+		t.Fatalf("relation features = %+v, want the building polygon", features)
+	}
+	if db.wayGetCalls != 1 {
+		t.Fatalf("feature pass GetWay calls = %d, want the cached polygon", db.wayGetCalls)
+	}
 }
 
 // TestNativeRelationFeaturePolygons pins the geometry rules the adapter also

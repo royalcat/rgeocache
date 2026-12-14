@@ -38,9 +38,15 @@ func (r *Repository) IterAddressPoints() iter.Seq2[osmrepo.AddressPoint, error] 
 }
 
 // IterWayFeatures projects the classified way stream once into road and
-// building features, in way id order.
+// building features, in way id order. It also fills the relation member way
+// cache, so the later relation-feature pass can assemble polygons from ways
+// this scan already decoded.
 func (r *Repository) IterWayFeatures() iter.Seq2[osmrepo.WayFeature, error] {
 	return func(yield func(osmrepo.WayFeature, error) bool) {
+		if err := r.ensureRelationIndex(); err != nil {
+			yield(osmrepo.WayFeature{}, err)
+			return
+		}
 		for way, err := range r.iterWays() {
 			if err != nil {
 				yield(osmrepo.WayFeature{}, err)
@@ -64,24 +70,19 @@ func (r *Repository) IterWayFeatures() iter.Seq2[osmrepo.WayFeature, error] {
 	}
 }
 
-// IterRelationFeatures projects the classified geometry relations once into
-// relation features, in relation id order. The polygon is assembled once and
-// shared by the building and area records; a zone-only relation carries neither
-// pointer but is still yielded so the generator keeps the same seen and
-// duplicate counts.
-//
-// Assembly runs in this single-threaded iterator: on the London extract 86
-// geometry relations take ~0.3 s, dominated by the lazy block decode GetWay
-// needs for member ways, not by the ring assembly. Moving it into the
-// generator's relation workers would change the projected contract (features
-// currently carry their assembled polygon) and is therefore a separate step.
+// IterRelationFeatures replays the classified relation index into relation
+// features, in relation id order. The polygon is assembled once and shared by
+// the building and area records; a zone-only relation carries neither pointer
+// but is still yielded so the generator keeps the same seen and duplicate
+// counts. Member ways already seen by IterWayFeatures are served from the way
+// cache, and polygons already assembled by IterZones are reused.
 func (r *Repository) IterRelationFeatures() iter.Seq2[osmrepo.RelationFeature, error] {
 	return func(yield func(osmrepo.RelationFeature, error) bool) {
-		for rel, err := range r.iterRelations() {
-			if err != nil {
-				yield(osmrepo.RelationFeature{}, err)
-				return
-			}
+		if err := r.ensureRelationIndex(); err != nil {
+			yield(osmrepo.RelationFeature{}, err)
+			return
+		}
+		for _, rel := range r.features {
 			if rel.Object == nil {
 				continue
 			}
@@ -100,7 +101,10 @@ func (r *Repository) IterRelationFeatures() iter.Seq2[osmrepo.RelationFeature, e
 
 			// A building relation only produced points when it was a
 			// multipolygon, so a boundary building needs no geometry at all.
-			var poly orb.MultiPolygon
+			var (
+				poly orb.MultiPolygon
+				err  error
+			)
 			if hasArea || rel.Object.Tags.Find("type") == "multipolygon" {
 				poly, err = r.relationPolygon(rel.Object)
 				if err != nil {
@@ -123,23 +127,18 @@ func (r *Repository) IterRelationFeatures() iter.Seq2[osmrepo.RelationFeature, e
 	}
 }
 
-// IterZones yields the boundary and place zones of the database, in relation id
-// order, with their polygons assembled from the member ways. A zone whose
-// polygon cannot be assembled is logged and skipped.
+// IterZones replays the zone part of the relation index, in relation id order,
+// with polygons assembled from the member ways. A zone whose polygon cannot be
+// assembled is logged and skipped; an assembled polygon is cached for a later
+// relation-feature pass on the same relation.
 func (r *Repository) IterZones() iter.Seq2[osmrepo.Zone, error] {
 	return func(yield func(osmrepo.Zone, error) bool) {
-		for rel, err := range r.db.IterRelations() {
-			if err != nil {
-				yield(osmrepo.Zone{}, err)
-				return
-			}
-			if rel == nil {
-				continue
-			}
-			kind, ok := osmrepo.ClassifyZone(rel.Tags)
-			if !ok {
-				continue
-			}
+		if err := r.ensureRelationIndex(); err != nil {
+			yield(osmrepo.Zone{}, err)
+			return
+		}
+		for _, zone := range r.zones {
+			rel := zone.relation
 			poly, err := r.relationPolygon(rel)
 			if err != nil {
 				slog.Default().Warn("skipping zone with unusable geometry",
@@ -148,7 +147,7 @@ func (r *Repository) IterZones() iter.Seq2[osmrepo.Zone, error] {
 			}
 			if !yield(osmrepo.Zone{
 				ID:      int64(rel.ID),
-				Kind:    kind,
+				Kind:    zone.kind,
 				Names:   osmrepo.LocalizedNamesFromTags(rel.Tags, "name", r.locale),
 				Polygon: poly,
 			}, nil) {
@@ -158,31 +157,19 @@ func (r *Repository) IterZones() iter.Seq2[osmrepo.Zone, error] {
 	}
 }
 
-// IterTranslations yields the name translations carried by associatedStreet
-// and route relations, in relation id order. An empty locale yields an empty
-// stream without scanning the database.
+// IterTranslations replays the translation part of the relation index, in
+// relation id order. An empty locale yields an empty stream without scanning
+// the database or building the index.
 func (r *Repository) IterTranslations() iter.Seq2[osmrepo.NameTranslation, error] {
 	return func(yield func(osmrepo.NameTranslation, error) bool) {
 		if r.locale == "" {
 			return
 		}
-		for rel, err := range r.db.IterRelations() {
-			if err != nil {
-				yield(osmrepo.NameTranslation{}, err)
-				return
-			}
-			if rel == nil {
-				continue
-			}
-			switch rel.Tags.Find("type") {
-			case "associatedStreet", "route":
-			default:
-				continue
-			}
-			translation, ok := osmrepo.LocalizedPair(rel.Tags, r.locale)
-			if !ok {
-				continue
-			}
+		if err := r.ensureRelationIndex(); err != nil {
+			yield(osmrepo.NameTranslation{}, err)
+			return
+		}
+		for _, translation := range r.translations {
 			if !yield(translation, nil) {
 				return
 			}
